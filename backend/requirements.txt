@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+python-multipart
+python-dotenv
+google-genai
+pydantic
+httpx
+dnspython
+python-whois
+cryptography
+opencv-python-headless
+numpy
+pillow
+qrcode[pil]
+reportlab

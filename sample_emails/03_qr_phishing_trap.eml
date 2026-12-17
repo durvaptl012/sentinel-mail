@@ -1,0 +1,47 @@
+From: KYC Compliance Team <kyc-alert@verify-upi-now.example>
+Reply-To: support.desk.99@gmail.com
+To: customer@bank-user.example
+Subject: ACTION REQUIRED: Scan QR Code Immediately to Avoid Account Block
+Date: Thu, 17 Dec 2026 14:20:00 +0000
+Message-ID: <kyc-qr-8841@verify-upi-now.example>
+Return-Path: <bounce@verify-upi-now.example>
+Authentication-Results: mx.bank-user.example; spf=fail; dkim=fail; dmarc=fail
+Received: from relay-nl.example (relay-nl.example [203.0.113.45]) by
+ mx.bank-user.example with ESMTPS id qhop2; Thu, 17 Dec 2026 14:20:09 +0000
+Received: from offshore-vps.example (offshore-vps.example [198.51.100.77]) by
+ relay-nl.example with ESMTP id qhop1; Thu, 17 Dec 2026 14:20:01 +0000
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============9157990319949041382=="
+
+--===============9157990319949041382==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+Dear Customer,
+
+Your account verification is pending and will be suspended within 2 hours.
+Scan the attached QR code (urgent_payment_qr.png) with any UPI app to complet=
+e instant verification.
+
+Do not ignore this final notice.
+
+--===============9157990319949041382==
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="urgent_payment_qr.png"
+MIME-Version: 1.0
+
+iVBORw0KGgoAAAANSUhEUgAAAUgAAAFIAQAAAAAab1qeAAACTUlEQVR4nO1a0W7DMAjk0P7/l5ng
+cNy9sUprIDON0jY5KZiAObBhUhStAuUgK6IllMtBVkRLKJeDrIiWUP8d+eUn8LeJwKdTmCD/7Dsy
+ZUR6vz0lkhL8CEOmOd2g687deuosJBA2o/Vo0fwL3mmi5zikmZvTItINn37645AWJkTEe1j2o09/
+zPwptBwNCMvERFeVFnrqKHti/YXBPA/x83pHpoxIb0XiR0wzu8c3jz9+uj4TiSBHwY8iocM4j7qr
+SiM95yARmZ2zZiR3Z54XpUcbPWcgbfFMcy+NC5wH/GSHf8pv603LYpNsyc2Zc+lOTNLgvU/JR/Bf
+bszll2FScnpZWWrKiLQB0pxyWmahiHke7rRopOcQ/xTaLDw0ffKlgBdemDIi7YA0F8a1hzl5Usa6
+WR89xyARdSYtSavmZZx+nbxVH4HdY8/mkdI921/JSbq89yFIRBpyCp+kidOmk1IkA22h54x8hOjG
+xyn5+6o3yUrtfj11Ep+35PEXP1rxns27USPSDutHuPpK27rx2Q46ZUTaZX0T7B+zOZ91k1+yDnrq
+JKStxczIPiyT2B95aY/q/XqOykfG6ijX3l9W362DnjqxPw+WRMk9Gf9YXjplRNpnf4it3vFmoXud
+c8qItM/+EDDmGfh7g8OsEWmH9WLI7h5HXcRik10Ra6CnTkQi6BFNyS0i2Q1tpucUpPkqZ/jm5Zpn
+P9ibfEn2+Worr1Zyt/feHgmX3K7INlPuCIu+KNroOYx/PmJEepAF0Qoo5CAroiWUy0FWZIqVvgF1
+++Ovm4OGqgAAAABJRU5ErkJggg==
+
+--===============9157990319949041382==--
