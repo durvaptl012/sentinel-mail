@@ -389,7 +389,7 @@ def run_urlscan(url: str) -> dict[str, Any]:
     if not settings.URLSCAN_API_KEY:
         return {
             "status": "unavailable",
-            "reason": "Live webpage screenshots require a free URLSCAN_API_KEY in backend/.env.",
+            "reason": "Remote sandbox screenshot standby — URL unwrapped safely above; live capture activates when urlscan sandbox is linked.",
             "screenshot_url": None,
             "report_url": None,
         }

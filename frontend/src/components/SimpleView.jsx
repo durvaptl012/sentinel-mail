@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -34,10 +34,10 @@ function renderSafeBodyNodes(text) {
         <span
           key={idx}
           title="Link disabled for your safety"
-          className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[12px] text-amber-200 select-all"
+          className="inline whitespace-normal break-all [overflow-wrap:anywhere] rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[12px] text-amber-200 select-all"
         >
-          <span>{defangUrl(part)}</span>
-          <span className="text-[10px] text-amber-300/75">(disabled)</span>
+          {defangUrl(part)}{" "}
+          <span className="text-[10px] text-amber-300/75 whitespace-nowrap">(disabled)</span>
         </span>
       );
     }
@@ -51,6 +51,7 @@ export default function SimpleView({
   onDownloadPdf,
 }) {
   const [expanded, setExpanded] = useState(false);
+  const previewCardRef = useRef(null);
 
   const bodyText = caseData?.body_text || "";
   const isLongBody = useMemo(() => {
@@ -115,8 +116,22 @@ export default function SimpleView({
   );
   const plainEnglishMeaning = ai.translation_summary || simple.summary || "";
 
+  const handleToggleExpand = () => {
+    if (expanded) {
+      setExpanded(false);
+      requestAnimationFrame(() => {
+        const rect = previewCardRef.current?.getBoundingClientRect();
+        if (rect && rect.top < 80) {
+          previewCardRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+    } else {
+      setExpanded(true);
+    }
+  };
+
   return (
-    <div className="mx-auto max-w-4xl space-y-5">
+    <div className="mx-auto max-w-4xl min-w-0 space-y-5">
       {/* Verdict Hero Card */}
       <SpotlightCard tint={tint} className="p-6 sm:p-8">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -178,41 +193,23 @@ export default function SimpleView({
       </SpotlightCard>
 
       {/* Safe Copy of This Email (Read-Only Snapshot) */}
-      <SpotlightCard tint="blue" className="overflow-hidden">
-        {/* Top Locked Status Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-gradient-to-r from-amber-500/[0.10] via-blue-500/[0.08] to-transparent px-5 py-2.5">
-          <div className="flex items-center gap-2 text-xs font-medium text-amber-100">
-            <Lock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-            <span>
-              Safe Read-Only Preview — Links disabled, images &amp; scripts blocked
-            </span>
-          </div>
+      <div ref={previewCardRef} className="min-w-0 max-w-full scroll-mt-24">
+        <SpotlightCard tint="blue" className="min-w-0 max-w-full overflow-hidden">
+          {/* Top Locked Status Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-gradient-to-r from-amber-500/[0.10] via-blue-500/[0.08] to-transparent px-5 py-2.5">
+            <div className="flex items-center gap-2 text-xs font-medium text-amber-100">
+              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span>
+                Safe Read-Only Preview — Links disabled, images &amp; scripts blocked
+              </span>
+            </div>
 
-          <div className="flex items-center gap-2">
             <span className="text-[11px] font-medium text-slate-400">
               Safe Copy of This Email
             </span>
-            {isLongBody && (
-              <button
-                type="button"
-                onClick={() => setExpanded((prev) => !prev)}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:bg-white/[0.12]"
-              >
-                {expanded ? (
-                  <>
-                    Collapse <ChevronUp className="h-3.5 w-3.5" />
-                  </>
-                ) : (
-                  <>
-                    Expand <ChevronDown className="h-3.5 w-3.5" />
-                  </>
-                )}
-              </button>
-            )}
           </div>
-        </div>
 
-        <div className="p-5 sm:p-6 space-y-4">
+          <div className="min-w-0 max-w-full p-5 sm:p-6 space-y-4">
           {/* Authentic Locked Email Header Rows */}
           <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#07090e]/90 p-4 text-xs">
             <div className="flex flex-wrap items-baseline gap-2">
@@ -279,21 +276,44 @@ export default function SimpleView({
           )}
 
           {/* Safe Plain-Text Email Body with Defanged Non-Clickable URLs */}
-          <div className="relative rounded-xl border border-white/[0.08] bg-[#06080d] p-4">
-            <div
-              className={`whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-200 ${
-                !expanded && isLongBody ? "max-h-44 overflow-hidden" : ""
-              }`}
-            >
-              {safeBodyNodes}
+          <div className="min-w-0 max-w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#06080d] p-4">
+            <div className="relative min-w-0 max-w-full overflow-hidden">
+              <div
+                className={`min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm leading-relaxed text-slate-200 ${
+                  !expanded && isLongBody ? "max-h-44 overflow-hidden" : ""
+                }`}
+              >
+                {safeBodyNodes}
+              </div>
+
+              {!expanded && isLongBody && (
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-[#06080d] to-transparent" />
+              )}
             </div>
 
-            {!expanded && isLongBody && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 rounded-b-xl bg-gradient-to-t from-[#06080d] to-transparent" />
+            {isLongBody && (
+              <div className="mt-3 flex justify-center pt-1">
+                <button
+                  type="button"
+                  onClick={handleToggleExpand}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
+                >
+                  {expanded ? (
+                    <>
+                      Show less <ChevronUp className="h-3.5 w-3.5" />
+                    </>
+                  ) : (
+                    <>
+                      Show more <ChevronDown className="h-3.5 w-3.5" />
+                    </>
+                  )}
+                </button>
+              </div>
             )}
           </div>
         </div>
-      </SpotlightCard>
+        </SpotlightCard>
+      </div>
 
       {/* Reasons & Next Steps */}
       <div className="grid grid-cols-1 gap-5 md:grid-cols-2">

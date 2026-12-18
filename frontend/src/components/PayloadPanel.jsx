@@ -36,7 +36,7 @@ export default function PayloadPanel({ caseData }) {
   return (
     <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
       {/* Left Card: QR Code Extractor */}
-      <SpotlightCard tint={qrCodes.length > 0 ? "amber" : "blue"} className="p-4">
+      <SpotlightCard tint={qrCodes.length > 0 ? "amber" : "blue"} className="min-w-0 overflow-hidden p-4">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2 text-xs font-semibold text-white">
             <QrCode className="h-4 w-4 text-amber-400" />
@@ -128,7 +128,7 @@ export default function PayloadPanel({ caseData }) {
       </SpotlightCard>
 
       {/* Right Card: Link Unwrapper & Safe Webpage Preview */}
-      <SpotlightCard tint={urls.some((u) => u.is_suspicious) ? "red" : "blue"} className="p-4">
+      <SpotlightCard tint={urls.some((u) => u.is_suspicious) ? "red" : "blue"} className="min-w-0 overflow-hidden p-4">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2 text-xs font-semibold text-white">
             <Link2 className="h-4 w-4 text-blue-400" />
@@ -147,21 +147,22 @@ export default function PayloadPanel({ caseData }) {
           <div className="space-y-3">
             {urls.map((u, idx) => {
               const st = scanState[u.final_url];
+              const hopCount = Math.max(0, (u.redirect_chain?.length || 1) - 1);
               return (
                 <div
                   key={idx}
-                  className={`rounded-xl border p-3 text-xs ${
+                  className={`min-w-0 overflow-hidden rounded-xl border p-3 text-xs ${
                     u.is_suspicious
                       ? "border-red-500/30 bg-red-500/[0.06]"
                       : "border-white/10 bg-[#07090e]"
                   }`}
                 >
-                  <p className="break-all font-mono text-[11px] text-white">
+                  <p className="break-all [overflow-wrap:anywhere] font-mono text-[11px] text-white">
                     {u.final_url}
                   </p>
-                  {u.redirect_chain?.length > 1 && (
-                    <p className="mt-1 text-[10px] text-amber-300">
-                      Unwrapped {u.redirect_chain.length} redirect hop(s) from {u.original_url}
+                  {hopCount > 0 && (
+                    <p className="mt-1 break-all [overflow-wrap:anywhere] text-[10px] text-amber-300">
+                      Unwrapped {hopCount} redirect hop(s) from {u.original_url}
                     </p>
                   )}
 
@@ -170,7 +171,7 @@ export default function PayloadPanel({ caseData }) {
                       {u.flags.map((f, fIdx) => (
                         <span
                           key={fIdx}
-                          className="rounded border border-red-500/30 bg-red-500/15 px-1.5 py-0.5 text-[10px] text-red-200"
+                          className="max-w-full break-words rounded border border-red-500/30 bg-red-500/15 px-1.5 py-0.5 text-[10px] text-red-200"
                         >
                           {f}
                         </span>
