@@ -1,19 +1,64 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileDown,
+  Languages,
+  Lock,
+  Paperclip,
+  QrCode,
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
 import SpotlightCard from "./SpotlightCard";
+
+const BODY_URL_REGEX = /((?:https?:\/\/|upi:\/\/)[^\s<>)"']+)/gi;
+
+function defangUrl(rawUrl) {
+  return rawUrl
+    .replace(/^https:\/\//i, "hxxps://")
+    .replace(/^http:\/\//i, "hxxp://")
+    .replace(/^upi:\/\//i, "upi[disabled]://");
+}
+
+function renderSafeBodyNodes(text) {
+  if (!text) return null;
+  const parts = text.split(BODY_URL_REGEX);
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (/^(?:https?:\/\/|upi:\/\/)/i.test(part)) {
+      return (
+        <span
+          key={idx}
+          title="Link disabled for your safety"
+          className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[12px] text-amber-200 select-all"
+        >
+          <span>{defangUrl(part)}</span>
+          <span className="text-[10px] text-amber-300/75">(disabled)</span>
+        </span>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
 
 export default function SimpleView({
   caseData,
   onSwitchToPro,
   onDownloadPdf,
 }) {
+  const [expanded, setExpanded] = useState(false);
+
+  const bodyText = caseData?.body_text || "";
+  const isLongBody = useMemo(() => {
+    return bodyText.length > 360 || bodyText.split("\n").length > 6;
+  }, [bodyText]);
+
+  const safeBodyNodes = useMemo(() => renderSafeBodyNodes(bodyText), [bodyText]);
+
   if (!caseData) {
     return (
       <SpotlightCard className="p-8 text-center">
@@ -26,6 +71,12 @@ export default function SimpleView({
 
   const score = caseData.scores?.fraud_score ?? 0;
   const simple = caseData.simple_view || {};
+  const meta = caseData.metadata || {};
+  const headers = caseData.headers || {};
+  const payloads = caseData.payloads || {};
+  const ai = caseData.ai_analysis || {};
+  const custody = caseData.chain_of_custody || {};
+
   const isCritical = score >= 70;
   const isWarning = score >= 40 && score < 70;
 
@@ -47,6 +98,22 @@ export default function SimpleView({
     : isWarning
     ? "Verify this sender independently before clicking links or replying."
     : "No dangerous scam patterns were detected in this message.";
+
+  const attachments = payloads.attachments || [];
+  const qrCodes = payloads.qr_codes || [];
+  const imageCount = attachments.filter((a) => a.is_image).length;
+  const attachmentLabel =
+    attachments.length === 0
+      ? "No attachments"
+      : imageCount === attachments.length
+      ? `${imageCount} image attachment${imageCount > 1 ? "s" : ""}`
+      : `${attachments.length} attachment${attachments.length > 1 ? "s" : ""}`;
+
+  const detectedLangs = ai.detected_languages || [];
+  const hasRegionalLanguage = detectedLangs.some((lang) =>
+    ["hindi", "hinglish", "gujarati", "gujlish"].includes(String(lang).toLowerCase())
+  );
+  const plainEnglishMeaning = ai.translation_summary || simple.summary || "";
 
   return (
     <div className="mx-auto max-w-4xl space-y-5">
@@ -108,6 +175,124 @@ export default function SimpleView({
             {simple.summary}
           </p>
         )}
+      </SpotlightCard>
+
+      {/* Safe Copy of This Email (Read-Only Snapshot) */}
+      <SpotlightCard tint="blue" className="overflow-hidden">
+        {/* Top Locked Status Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-gradient-to-r from-amber-500/[0.10] via-blue-500/[0.08] to-transparent px-5 py-2.5">
+          <div className="flex items-center gap-2 text-xs font-medium text-amber-100">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span>
+              Safe Read-Only Preview — Links disabled, images &amp; scripts blocked
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-medium text-slate-400">
+              Safe Copy of This Email
+            </span>
+            {isLongBody && (
+              <button
+                type="button"
+                onClick={() => setExpanded((prev) => !prev)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:bg-white/[0.12]"
+              >
+                {expanded ? (
+                  <>
+                    Collapse <ChevronUp className="h-3.5 w-3.5" />
+                  </>
+                ) : (
+                  <>
+                    Expand <ChevronDown className="h-3.5 w-3.5" />
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="p-5 sm:p-6 space-y-4">
+          {/* Authentic Locked Email Header Rows */}
+          <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#07090e]/90 p-4 text-xs">
+            <div className="flex flex-wrap items-baseline gap-2">
+              <span className="w-20 shrink-0 font-medium text-slate-400">From:</span>
+              <span className="text-slate-100 break-all">
+                {meta.sender_display ? (
+                  <>
+                    <strong className="font-semibold text-white">{meta.sender_display}</strong>{" "}
+                    <span className="font-mono text-slate-300">&lt;{meta.sender_email || "unknown"}&gt;</span>
+                  </>
+                ) : (
+                  <span className="font-mono text-slate-200">{meta.sender_email || "Unknown sender"}</span>
+                )}
+              </span>
+            </div>
+
+            {meta.reply_to_email && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="w-20 shrink-0 font-medium text-slate-400">Reply-To:</span>
+                <span className="font-mono text-slate-200 break-all">{meta.reply_to_email}</span>
+                {headers.reply_to_mismatch && (
+                  <span className="rounded-full border border-red-500/35 bg-red-500/15 px-2 py-0.5 text-[10px] font-semibold text-red-300">
+                    Different Reply Address
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-baseline gap-2">
+              <span className="w-20 shrink-0 font-medium text-slate-400">Subject:</span>
+              <span className="font-semibold text-white">{meta.subject || "(No Subject)"}</span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span className="w-20 shrink-0 font-medium text-slate-400">Date:</span>
+                <span className="text-slate-300">
+                  {meta.email_date || custody.ingested_ist || "Unknown date"}
+                </span>
+              </div>
+
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-slate-300">
+                <Paperclip className="h-3 w-3 text-slate-400" />
+                <span>{attachmentLabel}</span>
+                {qrCodes.length > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                    <QrCode className="h-3 w-3" />
+                    QR detected
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* 1-Line Plain English Meaning Note for Hindi / Hinglish / Gujarati */}
+          {hasRegionalLanguage && plainEnglishMeaning && (
+            <div className="flex items-start gap-2 rounded-xl border border-blue-500/25 bg-blue-500/[0.07] px-3.5 py-2 text-xs text-blue-100">
+              <Languages className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-400" />
+              <p className="leading-snug">
+                <strong className="text-blue-300">Plain English Meaning:</strong>{" "}
+                {plainEnglishMeaning}
+              </p>
+            </div>
+          )}
+
+          {/* Safe Plain-Text Email Body with Defanged Non-Clickable URLs */}
+          <div className="relative rounded-xl border border-white/[0.08] bg-[#06080d] p-4">
+            <div
+              className={`whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-200 ${
+                !expanded && isLongBody ? "max-h-44 overflow-hidden" : ""
+              }`}
+            >
+              {safeBodyNodes}
+            </div>
+
+            {!expanded && isLongBody && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 rounded-b-xl bg-gradient-to-t from-[#06080d] to-transparent" />
+            )}
+          </div>
+        </div>
       </SpotlightCard>
 
       {/* Reasons & Next Steps */}

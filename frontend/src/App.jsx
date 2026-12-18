@@ -438,6 +438,7 @@ export default function App() {
             inboxStatus={inboxStatus}
             scanMode={scanMode}
             analysisSource={activeCase?.analysis_source}
+            aiConfigured={Boolean(health?.ai_configured)}
             onOpenEmlUpload={() => {
               setScanMode("eml");
               setScreen("upload");

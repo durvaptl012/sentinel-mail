@@ -28,6 +28,7 @@ export default function TopBar({
   inboxStatus,
   scanMode,
   analysisSource,
+  aiConfigured = false,
   onOpenEmlUpload,
   onGoWelcome,
   onOpenSettings,
@@ -192,7 +193,9 @@ export default function TopBar({
                 ) : (
                   <>
                     <Cpu className="h-3 w-3 text-slate-400" />
-                    Local Heuristic Mode — Add Gemini Key for Deep AI
+                    {aiConfigured
+                      ? "Local Heuristic Fallback (Gemini Key Active)"
+                      : "Local Heuristic Mode — Add Gemini Key for Deep AI"}
                   </>
                 )}
               </span>

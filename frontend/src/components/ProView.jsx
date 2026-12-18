@@ -6,7 +6,6 @@ import {
   Copy,
   FileUp,
   Globe,
-  Languages,
   Maximize2,
   Search,
   ShieldCheck,
@@ -278,7 +277,7 @@ export default function ProView({
         {/* Center Column (xl:col-span-5): Interactive Email X-Ray & Payload Forensics */}
         <div className="xl:col-span-5 space-y-4">
           <SpotlightCard tint={fraudScore >= 70 ? "red" : "blue"} className="p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-3">
+            <div className="mb-3 border-b border-white/[0.07] pb-3">
               <div>
                 <h3 className="text-sm font-semibold text-white">
                   Interactive Email X-Ray
@@ -287,18 +286,20 @@ export default function ProView({
                   Psychological manipulation &amp; regional scam phrase detector
                 </p>
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {(ai.detected_languages || []).map((lang) => (
-                  <span
-                    key={lang}
-                    className="inline-flex items-center gap-1 rounded-md border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 text-[10px] font-medium text-blue-300"
-                  >
-                    <Languages className="h-3 w-3" />
-                    {lang}
-                  </span>
-                ))}
-              </div>
+              <p className="mt-2 text-xs">
+                <span className="text-slate-400">Languages detected:</span>{" "}
+                <span className="text-slate-100">
+                  {ai.detected_languages?.length ? ai.detected_languages.join(", ") : "Unknown"}
+                </span>
+              </p>
             </div>
+
+            {ai.translation_summary && (
+              <div className="mb-3 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-xs text-slate-300">
+                <strong className="font-medium text-slate-200">Language / Context Summary:</strong>{" "}
+                {ai.translation_summary}
+              </div>
+            )}
 
             {/* Header Strip */}
             <div className="mb-3 space-y-1.5 rounded-xl border border-white/[0.07] bg-[#07090e] p-3 text-xs">
@@ -331,13 +332,6 @@ export default function ProView({
                 <span className="font-medium text-white">{meta.subject}</span>
               </div>
             </div>
-
-            {ai.translation_summary && (
-              <div className="mb-3 rounded-xl border border-blue-500/25 bg-blue-500/[0.07] px-3 py-2 text-xs text-blue-100">
-                <strong className="text-blue-300">Language / Context Summary:</strong>{" "}
-                {ai.translation_summary}
-              </div>
-            )}
 
             <XRayEmailView
               bodyText={caseData.body_text}

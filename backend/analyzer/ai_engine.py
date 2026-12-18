@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -292,20 +293,44 @@ def _heuristic_analyze(
     }
 
 
-def _call_gemini(prompt: str, model_name: str) -> dict[str, Any]:
+def _call_gemini(prompt: str, model_name: str, timeout_ms: int = 12000) -> dict[str, Any]:
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=settings.GEMINI_API_KEY)
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=AIAnalysisSchema,
-            temperature=0.1,
+    client = genai.Client(
+        api_key=settings.GEMINI_API_KEY,
+        http_options=types.HttpOptions(
+            timeout=timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
         ),
     )
+    base_cfg: dict[str, Any] = {
+        "response_mime_type": "application/json",
+        "response_schema": AIAnalysisSchema,
+        "temperature": 0.1,
+        "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+    }
+
+    try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                **base_cfg,
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+            ),
+        )
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "thinking" in msg and ("unsupported" in msg or "invalid" in msg or "400" in msg):
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(**base_cfg),
+            )
+        else:
+            raise
+
     parsed = AIAnalysisSchema.model_validate_json(response.text)
     data = parsed.model_dump()
     data["analysis_source"] = "gemini_ai"
@@ -364,9 +389,21 @@ Instructions:
 3. Write simple_reasons and simple_next_steps in calm, clear, non-technical plain English for everyday users.
 """
 
-    for model_name in (settings.GEMINI_MODEL, settings.GEMINI_FALLBACK_MODEL):
+    candidates: list[str] = []
+    for m in (settings.GEMINI_MODEL, settings.GEMINI_FALLBACK_MODEL, "gemini-3.5-flash-lite"):
+        if m and m not in candidates:
+            candidates.append(m)
+
+    deadline = time.monotonic() + 25.0
+
+    for model_name in candidates:
+        remaining_s = deadline - time.monotonic()
+        if remaining_s < 10.0:
+            logger.warning("Gemini total AI time cap (25s) reached; falling back to local heuristics.")
+            break
+        req_timeout_ms = min(12000, int(remaining_s * 1000))
         try:
-            ai_res = _call_gemini(prompt, model_name)
+            ai_res = _call_gemini(prompt, model_name, timeout_ms=req_timeout_ms)
             # Keep only highlights that actually appear in body_text (case-insensitive check)
             body_lower = body_text.lower()
             valid_hl = [
@@ -379,9 +416,9 @@ Instructions:
             return ai_res
         except Exception as exc:
             msg = str(exc).lower()
-            logger.warning("Gemini model %s failed (%s); trying fallback.", model_name, exc)
-            if "not found" in msg or "404" in msg or "unsupported" in msg:
-                continue
-            break
+            logger.warning("Gemini model %s failed (%s); checking fallback.", model_name, exc)
+            if "api_key_invalid" in msg or "api key not valid" in msg or "permission_denied" in msg:
+                break
+            continue
 
     return fallback
