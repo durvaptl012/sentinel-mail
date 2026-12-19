@@ -16,9 +16,10 @@ import whois
 
 logger = logging.getLogger("sentinel_mail.origin")
 
-# In-memory TTL cache for ip-api.com and WHOIS/DNS lookups
+# In-memory TTL cache for ip-api.com, WHOIS/DNS, and Tor bulk exit list lookups
 _IP_GEO_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _DOMAIN_INTEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_TOR_EXIT_CACHE: dict[str, Any] = {"ts": 0.0, "ips": None}
 _CACHE_TTL_SECONDS = 3600
 
 # RFC 5737 synthetic documentation IP mapping so sample emails work cleanly without touching real IPs
@@ -139,6 +140,9 @@ def _geolocate_ip(ip_str: str) -> dict[str, Any]:
             "isp": "Unknown",
             "org": "",
             "is_vpn_or_hosting": False,
+            "proxy_flag": None,
+            "hosting_flag": None,
+            "geo_lookup_ok": False,
             "demo_simulated": False,
         }
 
@@ -158,7 +162,14 @@ def _geolocate_ip(ip_str: str) -> dict[str, Any]:
                 "is_vpn_or_hosting": True,
             },
         )
-        return {"origin_ip": ip_str, **demo, "demo_simulated": True}
+        return {
+            "origin_ip": ip_str,
+            **demo,
+            "proxy_flag": None,
+            "hosting_flag": None,
+            "geo_lookup_ok": False,
+            "demo_simulated": True,
+        }
 
     now = time.time()
     cached = _IP_GEO_CACHE.get(ip_str)
@@ -180,6 +191,9 @@ def _geolocate_ip(ip_str: str) -> dict[str, Any]:
         "isp": "Lookup unavailable",
         "org": "",
         "is_vpn_or_hosting": False,
+        "proxy_flag": None,
+        "hosting_flag": None,
+        "geo_lookup_ok": False,
         "demo_simulated": False,
     }
     try:
@@ -192,7 +206,11 @@ def _geolocate_ip(ip_str: str) -> dict[str, Any]:
                     org = data.get("org") or ""
                     asn = data.get("as") or ""
                     combined = f"{isp} {org} {asn}".lower()
-                    vps_hit = bool(data.get("hosting")) or bool(data.get("proxy")) or any(
+                    proxy_raw = data.get("proxy")
+                    hosting_raw = data.get("hosting")
+                    proxy_flag = bool(proxy_raw) if isinstance(proxy_raw, bool) else None
+                    hosting_flag = bool(hosting_raw) if isinstance(hosting_raw, bool) else None
+                    vps_hit = bool(proxy_raw) or bool(hosting_raw) or any(
                         kw in combined for kw in _VPS_KEYWORDS
                     )
                     result = {
@@ -206,6 +224,9 @@ def _geolocate_ip(ip_str: str) -> dict[str, Any]:
                         "isp": isp or "Unknown",
                         "org": org or asn,
                         "is_vpn_or_hosting": vps_hit,
+                        "proxy_flag": proxy_flag,
+                        "hosting_flag": hosting_flag,
+                        "geo_lookup_ok": True,
                         "demo_simulated": False,
                     }
     except Exception as exc:
@@ -384,6 +405,217 @@ def _lookup_domain_intel(domain: str, is_demo_email: bool) -> dict[str, Any]:
     return dict(intel)
 
 
+def _check_tor_exit_node(ip_str: str) -> dict[str, str]:
+    now = time.time()
+    cached_ips: set[str] | None = _TOR_EXIT_CACHE.get("ips")
+    if cached_ips is None or (now - float(_TOR_EXIT_CACHE.get("ts") or 0.0)) >= _CACHE_TTL_SECONDS:
+        try:
+            with httpx.Client(timeout=3.0) as client:
+                resp = client.get("https://check.torproject.org/torbulkexitlist")
+                if resp.status_code == 200 and resp.text:
+                    parsed_ips: set[str] = set()
+                    for line in resp.text.splitlines():
+                        token = line.strip()
+                        if not token or token.startswith("#"):
+                            continue
+                        try:
+                            ipaddress.ip_address(token)
+                            parsed_ips.add(token)
+                        except ValueError:
+                            continue
+                    if parsed_ips:
+                        _TOR_EXIT_CACHE["ts"] = now
+                        _TOR_EXIT_CACHE["ips"] = parsed_ips
+                        cached_ips = parsed_ips
+        except Exception as exc:
+            logger.debug("Tor bulk exit list lookup failed: %s", exc)
+            cached_ips = _TOR_EXIT_CACHE.get("ips") if (now - float(_TOR_EXIT_CACHE.get("ts") or 0.0)) < _CACHE_TTL_SECONDS else None
+
+    if not cached_ips:
+        return {
+            "status": "unavailable",
+            "label": "Lookup Unavailable",
+            "detail": "Could not fetch the Tor Project bulk exit list within the 3s timeout.",
+        }
+
+    if ip_str in cached_ips:
+        return {
+            "status": "detected",
+            "label": "Exit Node Listed",
+            "detail": f"{ip_str} appears on the live Tor Project bulk exit node list.",
+        }
+    return {
+        "status": "not_listed",
+        "label": "Not Listed",
+        "detail": f"{ip_str} was not found in the live Tor Project bulk exit node list.",
+    }
+
+
+def _check_spamhaus_xbl(ip_str: str) -> dict[str, str]:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return {
+            "status": "unavailable",
+            "label": "Lookup Unavailable",
+            "detail": "Originating IP is not a valid IPv4 address for Spamhaus XBL lookup.",
+        }
+
+    if not isinstance(ip_obj, ipaddress.IPv4Address):
+        return {
+            "status": "unavailable",
+            "label": "IPv6 / Not Applicable",
+            "detail": "Spamhaus XBL reversed-octet lookup only applies to IPv4 addresses.",
+        }
+
+    reversed_octets = ".".join(reversed(ip_str.split(".")))
+    query_name = f"{reversed_octets}.xbl.spamhaus.org"
+
+    try:
+        resolver = dns.resolver.Resolver()
+        resolver.lifetime = 2.5
+        answers = resolver.resolve(query_name, "A")
+        codes = [str(r.address) for r in answers]
+
+        if any(c.startswith("127.255.255.") for c in codes):
+            return {
+                "status": "unavailable",
+                "label": "Resolver Blocked / N/A",
+                "detail": "Public DNS resolver blocked by Spamhaus policy (127.255.255.x); cannot verify XBL status.",
+            }
+        if any(c in {"127.0.0.4", "127.0.0.5", "127.0.0.6", "127.0.0.7"} for c in codes):
+            return {
+                "status": "listed",
+                "label": "Botnet / XBL Listed",
+                "detail": f"Spamhaus XBL returned {', '.join(codes)} indicating compromised/botnet host activity.",
+            }
+        return {
+            "status": "unavailable",
+            "label": "Lookup Unavailable",
+            "detail": f"Unexpected DNSBL response code ({', '.join(codes)}) from xbl.spamhaus.org.",
+        }
+    except dns.resolver.NXDOMAIN:
+        return {
+            "status": "not_listed",
+            "label": "Not Listed",
+            "detail": f"{ip_str} returned NXDOMAIN on xbl.spamhaus.org (not listed on XBL).",
+        }
+    except Exception as exc:
+        logger.debug("Spamhaus XBL lookup unavailable for %s: %s", ip_str, exc)
+        return {
+            "status": "unavailable",
+            "label": "Lookup Unavailable",
+            "detail": "Spamhaus XBL DNS query timed out or failed.",
+        }
+
+
+def _build_anonymization_audit(origin_ip: str, origin_geo: dict[str, Any], is_demo_email: bool) -> dict[str, Any]:
+    open_relay_entry = {
+        "status": "not_checked",
+        "label": "Not Checked (Passive)",
+        "detail": "Active SMTP port-25 relay probing is skipped in passive mode for safety and network limits.",
+    }
+
+    if is_demo_email or _is_rfc5737(origin_ip):
+        demo_vps = bool(origin_geo.get("is_vpn_or_hosting"))
+        return {
+            "mode": "demo_simulated",
+            "vpn_or_proxy": {
+                "status": "demo_simulated",
+                "label": "Not Simulated (Demo IP)",
+                "detail": "Live VPN/proxy feeds are not queried on RFC 5737 sample addresses.",
+            },
+            "hosting_vps": {
+                "status": "demo_simulated",
+                "label": "Demo VPS Flag" if demo_vps else "Not Simulated (Demo IP)",
+                "detail": (
+                    "Derived from RFC 5737 sample email metadata indicating demo VPS hosting."
+                    if demo_vps
+                    else "RFC 5737 sample email metadata does not flag VPS hosting."
+                ),
+            },
+            "tor_exit": {
+                "status": "demo_simulated",
+                "label": "Skipped (Demo IP)",
+                "detail": "Live Tor exit node list is not queried on RFC 5737 documentation/sample addresses.",
+            },
+            "botnet_xbl": {
+                "status": "demo_simulated",
+                "label": "Skipped (Demo IP)",
+                "detail": "Live Spamhaus XBL DNSBL is not queried on RFC 5737 documentation/sample addresses.",
+            },
+            "open_relay": open_relay_entry,
+        }
+
+    if not origin_ip or not _is_public_or_demo_ip(origin_ip):
+        unavail = {
+            "status": "unavailable",
+            "label": "No Public IP",
+            "detail": "No public originating IP was found in Received headers.",
+        }
+        return {
+            "mode": "unavailable",
+            "vpn_or_proxy": dict(unavail),
+            "hosting_vps": dict(unavail),
+            "tor_exit": dict(unavail),
+            "botnet_xbl": dict(unavail),
+            "open_relay": open_relay_entry,
+        }
+
+    proxy_flag = origin_geo.get("proxy_flag")
+    hosting_flag = origin_geo.get("hosting_flag")
+
+    if proxy_flag is True:
+        vpn_or_proxy = {
+            "status": "detected",
+            "label": "Proxy / VPN Flag",
+            "detail": "ip-api.com flagged this IP as a VPN, Tor, or anonymous proxy endpoint.",
+        }
+    elif proxy_flag is False:
+        vpn_or_proxy = {
+            "status": "not_detected",
+            "label": "Not Detected",
+            "detail": "ip-api.com proxy/VPN flag is false for this IP.",
+        }
+    else:
+        vpn_or_proxy = {
+            "status": "unavailable",
+            "label": "Lookup Unavailable",
+            "detail": "ip-api.com did not return a separate proxy flag for this IP.",
+        }
+
+    if hosting_flag is True:
+        hosting_vps = {
+            "status": "detected",
+            "label": "Cloud / Data Center",
+            "detail": "ip-api.com flagged this IP as cloud, colocation, or data center hosting.",
+        }
+    elif hosting_flag is False:
+        hosting_vps = {
+            "status": "not_detected",
+            "label": "Not Detected",
+            "detail": "ip-api.com hosting/data-center flag is false for this IP.",
+        }
+    else:
+        hosting_vps = {
+            "status": "unavailable",
+            "label": "Lookup Unavailable",
+            "detail": "ip-api.com did not return a separate hosting flag for this IP.",
+        }
+
+    tor_exit = _check_tor_exit_node(origin_ip)
+    botnet_xbl = _check_spamhaus_xbl(origin_ip)
+
+    return {
+        "mode": "live",
+        "vpn_or_proxy": vpn_or_proxy,
+        "hosting_vps": hosting_vps,
+        "tor_exit": tor_exit,
+        "botnet_xbl": botnet_xbl,
+        "open_relay": open_relay_entry,
+    }
+
+
 def analyze_origin(parsed: dict[str, Any], headers_res: dict[str, Any]) -> dict[str, Any]:
     hops = headers_res.get("received_hops", [])
     public_ips: list[str] = []
@@ -395,6 +627,7 @@ def analyze_origin(parsed: dict[str, Any], headers_res: dict[str, Any]) -> dict[
     origin_ip = public_ips[0] if public_ips else ""
     origin_geo = _geolocate_ip(origin_ip)
     is_demo_email = bool(origin_geo.get("demo_simulated")) or any(_is_rfc5737(ip) for ip in public_ips)
+    anonymization = _build_anonymization_audit(origin_ip, origin_geo, is_demo_email)
 
     route_points: list[dict[str, Any]] = []
     for idx, ip_str in enumerate(public_ips[:4]):
@@ -439,6 +672,7 @@ def analyze_origin(parsed: dict[str, Any], headers_res: dict[str, Any]) -> dict[
         "org": origin_geo["org"],
         "is_vpn_or_hosting": bool(origin_geo["is_vpn_or_hosting"]),
         "demo_simulated": bool(origin_geo["demo_simulated"]),
+        "anonymization": anonymization,
         "route_points": route_points,
         "domain_intel": domain_intel,
     }
