@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -20,8 +20,13 @@ _FREE_WEBMAIL_DOMAINS = {
 }
 
 
-def _extract_auth_status(auth_headers: list[str], spf_headers: list[str], dkim_sigs: list[str]) -> dict[str, str]:
-    joined_auth = " ; ".join(auth_headers).lower()
+def _extract_auth_status(
+    auth_headers: list[str],
+    spf_headers: list[str],
+    dkim_sigs: list[str],
+) -> tuple[dict[str, str], dict[str, Any]]:
+    top_auth_raw = auth_headers[0].strip() if auth_headers else ""
+    top_auth = top_auth_raw.lower()
     joined_spf = " ; ".join(spf_headers).lower()
 
     def _find(proto: str, text: str) -> str:
@@ -35,8 +40,16 @@ def _extract_auth_status(auth_headers: list[str], spf_headers: list[str], dkim_s
             return "NONE"
         return val
 
-    spf = _find("spf", joined_auth)
-    if spf == "UNKNOWN" and joined_spf:
+    spf = _find("spf", top_auth)
+    spf_source = "Authentication-Results" if spf != "UNKNOWN" else "missing"
+    spf_detail: str | None = None
+
+    if spf != "UNKNOWN":
+        m_spf_det = re.search(r"(?:smtp\.mailfrom|header\.from)=([^\s;]+)", top_auth)
+        if m_spf_det:
+            spf_detail = m_spf_det.group(0)
+    elif joined_spf:
+        spf_source = "Received-SPF"
         if "pass" in joined_spf:
             spf = "PASS"
         elif "softfail" in joined_spf:
@@ -45,13 +58,70 @@ def _extract_auth_status(auth_headers: list[str], spf_headers: list[str], dkim_s
             spf = "FAIL"
         elif "none" in joined_spf:
             spf = "NONE"
+        spf_detail = spf_headers[0].strip()[:100]
 
-    dkim = _find("dkim", joined_auth)
+    dkim = _find("dkim", top_auth)
     if dkim == "UNKNOWN" and dkim_sigs:
         dkim = "NONE"
 
-    dmarc = _find("dmarc", joined_auth)
-    return {"spf": spf, "dkim": dkim, "dmarc": dmarc}
+    dmarc = _find("dmarc", top_auth)
+
+    authserv_id: str | None = None
+    if top_auth_raw:
+        first_chunk = top_auth_raw.split(";", 1)[0].strip()
+        if first_chunk and "=" not in first_chunk:
+            authserv_id = first_chunk.split()[0].strip()
+
+    dkim_domain: str | None = None
+    dkim_selector: str | None = None
+    if dkim_sigs:
+        joined_dkim_sigs = " ; ".join(dkim_sigs)
+        m_d = re.search(r"(?:^|[;\s])d=([^\s;]+)", joined_dkim_sigs, re.IGNORECASE)
+        m_s = re.search(r"(?:^|[;\s])s=([^\s;]+)", joined_dkim_sigs, re.IGNORECASE)
+        if m_d:
+            dkim_domain = m_d.group(1).strip()
+        if m_s:
+            dkim_selector = m_s.group(1).strip()
+    if not dkim_domain and top_auth:
+        m_hd = re.search(r"\bheader\.d=([^\s;]+)", top_auth)
+        if m_hd:
+            dkim_domain = m_hd.group(1).strip()
+    if not dkim_selector and top_auth:
+        m_hs = re.search(r"\bheader\.s=([^\s;]+)", top_auth)
+        if m_hs:
+            dkim_selector = m_hs.group(1).strip()
+
+    dmarc_policy: str | None = None
+    dmarc_header_from: str | None = None
+    if top_auth:
+        m_pol = re.search(r"\bp=(none|quarantine|reject)\b", top_auth)
+        if m_pol:
+            dmarc_policy = m_pol.group(1).lower()
+        m_hf = re.search(r"\bheader\.from=([^\s;]+)", top_auth)
+        if m_hf:
+            dmarc_header_from = m_hf.group(1).strip()
+
+    auth_header_count = len(auth_headers)
+    duplicate_auth_headers = auth_header_count > 1
+    warning = (
+        "Multiple Authentication-Results headers found; only the topmost receiving-server header was trusted to reduce spoofing risk."
+        if duplicate_auth_headers
+        else None
+    )
+
+    auth_details = {
+        "authserv_id": authserv_id,
+        "auth_header_count": auth_header_count,
+        "duplicate_auth_headers": duplicate_auth_headers,
+        "spf_source": spf_source,
+        "spf_detail": spf_detail,
+        "dkim_domain": dkim_domain,
+        "dkim_selector": dkim_selector,
+        "dmarc_policy": dmarc_policy,
+        "dmarc_header_from": dmarc_header_from,
+        "warning": warning,
+    }
+    return {"spf": spf, "dkim": dkim, "dmarc": dmarc}, auth_details
 
 
 def _is_valid_ip(ip_str: str) -> bool:
@@ -101,11 +171,69 @@ def _format_offset(hours: float) -> str:
     return f"UTC{sign}{hh:02d}:{mm:02d}"
 
 
+def _validate_message_id_format(message_id: str) -> bool | None:
+    raw = (message_id or "").strip()
+    if not raw:
+        return None
+    if not (raw.startswith("<") and raw.endswith(">")):
+        return False
+    inner = raw[1:-1]
+    if not inner or any(ch.isspace() for ch in inner):
+        return False
+    if inner.count("@") != 1:
+        return False
+    local, domain = inner.split("@", 1)
+    if not local or not domain or "." not in domain:
+        return False
+    if any(not part for part in domain.split(".")):
+        return False
+    return True
+
+
+def _audit_received_chain(received_hops: list[dict[str, Any]]) -> dict[str, Any]:
+    parsed_points: list[tuple[int, datetime]] = []
+    for hop in received_hops:
+        ts = (hop.get("timestamp") or "").strip()
+        if not ts:
+            continue
+        try:
+            dt = parsedate_to_datetime(ts)
+            if dt and dt.utcoffset() is not None:
+                parsed_points.append((int(hop["hop"]), dt.astimezone(timezone.utc)))
+        except Exception:
+            continue
+
+    timestamp_order_issue = False
+    time_order_note = (
+        "Chronological order OK"
+        if len(parsed_points) >= 2
+        else "Insufficient parseable timestamps"
+    )
+
+    for i in range(1, len(parsed_points)):
+        prev_hop, prev_dt = parsed_points[i - 1]
+        curr_hop, curr_dt = parsed_points[i]
+        diff = prev_dt - curr_dt
+        if diff > timedelta(minutes=5):
+            mins = int(round(diff.total_seconds() / 60.0))
+            timestamp_order_issue = True
+            time_order_note = (
+                f"Hop {curr_hop} is {mins} min earlier than Hop {prev_hop} (clock skew or forged header)."
+            )
+            break
+
+    return {
+        "hop_count": len(received_hops),
+        "timestamp_order_issue": timestamp_order_issue,
+        "time_order_note": time_order_note,
+    }
+
+
 def analyze_headers(parsed: dict[str, Any]) -> dict[str, Any]:
     meta = parsed["metadata"]
     raw_hdrs = parsed["raw_headers"]
 
-    auth = _extract_auth_status(
+    auth, auth_details = _extract_auth_status(
         raw_hdrs.get("authentication_results", []),
         raw_hdrs.get("received_spf", []),
         raw_hdrs.get("dkim_signatures", []),
@@ -127,6 +255,7 @@ def analyze_headers(parsed: dict[str, Any]) -> dict[str, Any]:
         return_path_domain and sender_domain and return_path_domain.lower() != sender_domain.lower()
     )
 
+    message_id_format_valid = _validate_message_id_format(message_id)
     msg_id_domain = ""
     if "@" in message_id:
         msg_id_domain = message_id.split("@", 1)[1].strip("<> ").lower()
@@ -153,24 +282,36 @@ def analyze_headers(parsed: dict[str, Any]) -> dict[str, Any]:
 
     received_hops = _parse_received_hops(raw_hdrs.get("received", []))
     sparse_or_missing_hops = len(received_hops) < 2
+    received_audit = _audit_received_chain(received_hops)
 
     anomalies: list[str] = []
+
+    def _add_anomaly(note: str) -> None:
+        if note and note not in anomalies:
+            anomalies.append(note)
+
     if auth["spf"] in {"FAIL", "SOFTFAIL"}:
-        anomalies.append(f"SPF check returned {auth['spf']} (unauthorized sending server).")
+        _add_anomaly(f"SPF check returned {auth['spf']} (unauthorized sending server).")
     if auth["dkim"] == "FAIL":
-        anomalies.append("DKIM cryptographic signature verification FAILED.")
+        _add_anomaly("DKIM cryptographic signature verification FAILED.")
     if auth["dmarc"] == "FAIL":
-        anomalies.append("DMARC domain alignment policy FAILED.")
+        _add_anomaly("DMARC domain alignment policy FAILED.")
+    if auth_details.get("duplicate_auth_headers") and auth_details.get("warning"):
+        _add_anomaly(auth_details["warning"])
     if reply_to_mismatch:
-        anomalies.append(f"Reply-To ({reply_to_email}) differs from From address ({sender_email}).")
+        _add_anomaly(f"Reply-To ({reply_to_email}) differs from From address ({sender_email}).")
     if return_path_mismatch:
-        anomalies.append(f"Return-Path domain ({return_path_domain}) mismatches From domain ({sender_domain}).")
+        _add_anomaly(f"Return-Path domain ({return_path_domain}) mismatches From domain ({sender_domain}).")
     if display_name_spoofing:
-        anomalies.append(f"Display-name spoofing clue in '{sender_display} <{sender_email}>'.")
+        _add_anomaly(f"Display-name spoofing clue in '{sender_display} <{sender_email}>'.")
+    if message_id_format_valid is False:
+        _add_anomaly(f"Message-ID ('{message_id}') has an invalid RFC format.")
     if message_id_mismatch:
-        anomalies.append(f"Message-ID domain ({msg_id_domain}) differs from From domain ({sender_domain}).")
+        _add_anomaly(f"Message-ID domain ({msg_id_domain}) differs from From domain ({sender_domain}).")
     if sparse_or_missing_hops:
-        anomalies.append("Fewer than 2 Received relay hops detected (possible forged or stripped headers).")
+        _add_anomaly("Fewer than 2 Received relay hops detected (possible forged or stripped headers).")
+    if received_audit.get("timestamp_order_issue"):
+        _add_anomaly(received_audit["time_order_note"])
 
     # Parse Date header offset for Time-Zone Lie Detector (finalized once origin geo/claimed region are known)
     email_offset_hours: float | None = None
@@ -189,12 +330,15 @@ def analyze_headers(parsed: dict[str, Any]) -> dict[str, Any]:
         "spf": auth["spf"],
         "dkim": auth["dkim"],
         "dmarc": auth["dmarc"],
+        "auth_details": auth_details,
         "reply_to_mismatch": reply_to_mismatch,
         "return_path_mismatch": return_path_mismatch,
         "message_id_mismatch": message_id_mismatch,
+        "message_id_format_valid": message_id_format_valid,
         "display_name_spoofing": display_name_spoofing,
         "sparse_or_missing_hops": sparse_or_missing_hops,
         "received_hops": received_hops,
+        "received_audit": received_audit,
         "anomalies": anomalies,
         "email_offset_hours": email_offset_hours,
         "email_offset_str": email_offset_str,

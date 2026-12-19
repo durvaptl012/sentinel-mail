@@ -2,10 +2,13 @@ import React, { useState } from "react";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   FileUp,
   Globe,
+  Info,
   Maximize2,
   Search,
   ShieldCheck,
@@ -88,6 +91,9 @@ export default function ProView({
 }) {
   const [feedSearch, setFeedSearch] = useState("");
   const [copiedSha, setCopiedSha] = useState(false);
+  const [openHeaderInfo, setOpenHeaderInfo] = useState("");
+  const [hopsExpanded, setHopsExpanded] = useState(false);
+  const [anomaliesExpanded, setAnomaliesExpanded] = useState(false);
 
   const filteredFeed = cases.filter((c) => {
     if (!feedSearch.trim()) return true;
@@ -360,6 +366,290 @@ export default function ProView({
               <AuthBadge name="DMARC" status={headers.dmarc} />
             </div>
 
+            {/* Compact Auth Metadata Strip */}
+            {(() => {
+              const ad = headers.auth_details;
+              if (!ad) {
+                return (
+                  <div className="mt-2.5 flex items-center justify-between rounded-lg border border-slate-800/80 bg-slate-900/40 px-2.5 py-1.5 text-[10px] text-slate-400">
+                    <span>Auth Metadata</span>
+                    <span className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 font-mono text-slate-300">
+                      Re-scan for auth metadata
+                    </span>
+                  </div>
+                );
+              }
+              const dkimText =
+                ad.dkim_domain || ad.dkim_selector
+                  ? `d=${ad.dkim_domain || "—"} / s=${ad.dkim_selector || "—"}`
+                  : "Not in header";
+              return (
+                <div className="mt-2.5 space-y-2">
+                  <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-slate-900/40 px-2.5 py-2 text-[10px]">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="shrink-0 whitespace-nowrap text-slate-400">
+                        Auth Server :
+                      </span>
+                      <span className="break-all text-right font-mono text-slate-200">
+                        {ad.authserv_id || "Not in header"}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="shrink-0 whitespace-nowrap text-slate-400">
+                        SPF Source :
+                      </span>
+                      <span className="break-all text-right font-mono text-slate-200">
+                        {ad.spf_source || "Not in header"}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="shrink-0 whitespace-nowrap text-slate-400">
+                        DKIM d= / s= :
+                      </span>
+                      <span className="break-all text-right font-mono text-slate-200">
+                        {dkimText}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <span className="shrink-0 whitespace-nowrap text-slate-400">
+                        DMARC p= :
+                      </span>
+                      <span className="break-all text-right font-mono text-slate-200">
+                        {ad.dmarc_policy || "Not in header"}
+                      </span>
+                    </div>
+                  </div>
+
+                  {ad.duplicate_auth_headers && ad.warning && (
+                    <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[10px] leading-relaxed text-amber-200">
+                      <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
+                      <span>{ad.warning}</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Header & Routing Trust Sub-Box */}
+            {(() => {
+              const replyPresent = Boolean(meta.reply_to_email);
+              const replyStatus = !replyPresent
+                ? { text: "Not Present", cls: "border-slate-700/70 bg-slate-800/50 text-slate-400" }
+                : headers.reply_to_mismatch
+                ? { text: "Mismatch", cls: "border-red-500/40 bg-red-500/15 text-red-300" }
+                : { text: "Match", cls: "border-emerald-500/35 bg-emerald-500/15 text-emerald-300" };
+
+              const rpPresent = Boolean(meta.return_path);
+              const rpStatus = !rpPresent
+                ? { text: "Not Present", cls: "border-slate-700/70 bg-slate-800/50 text-slate-400" }
+                : headers.return_path_mismatch
+                ? { text: "Mismatch", cls: "border-red-500/40 bg-red-500/15 text-red-300" }
+                : { text: "Match", cls: "border-emerald-500/35 bg-emerald-500/15 text-emerald-300" };
+
+              const midPresent = Boolean(meta.message_id);
+              const midStatus = !midPresent
+                ? { text: "Not Present", cls: "border-slate-700/70 bg-slate-800/50 text-slate-400" }
+                : headers.message_id_format_valid === false
+                ? { text: "Invalid Format", cls: "border-red-500/40 bg-red-500/15 text-red-300" }
+                : headers.message_id_mismatch
+                ? { text: "Domain Mismatch", cls: "border-amber-500/40 bg-amber-500/15 text-amber-300" }
+                : { text: "Valid & Match", cls: "border-emerald-500/35 bg-emerald-500/15 text-emerald-300" };
+
+              const dispStatus = headers.display_name_spoofing
+                ? { text: "Spoofing Clue", cls: "border-amber-500/40 bg-amber-500/15 text-amber-300" }
+                : { text: "Consistent", cls: "border-slate-700/90 bg-slate-800/75 text-slate-200" };
+
+              const hops = headers.received_hops || [];
+              const recAudit = headers.received_audit;
+              const hopBadge = headers.sparse_or_missing_hops
+                ? { text: `${hops.length} hop(s) · Sparse (<2 hops)`, cls: "border-amber-500/40 bg-amber-500/15 text-amber-300" }
+                : recAudit?.timestamp_order_issue
+                ? { text: `${hops.length} hops · Order Anomaly`, cls: "border-amber-500/40 bg-amber-500/15 text-amber-300" }
+                : recAudit?.time_order_note === "Chronological order OK"
+                ? { text: `${hops.length} hops · Order OK`, cls: "border-emerald-500/35 bg-emerald-500/15 text-emerald-300" }
+                : { text: `${hops.length} hop(s) · Parsed`, cls: "border-slate-700/90 bg-slate-800/75 text-slate-200" };
+
+              const anomalies = headers.anomalies || [];
+
+              const infoRows = [
+                {
+                  key: "reply_to",
+                  label: "Reply-To :",
+                  badge: replyStatus,
+                  detail: replyPresent
+                    ? `Reply-To (${meta.reply_to_email}) vs From (${meta.sender_email || "unknown"})`
+                    : "No Reply-To header present in this email.",
+                },
+                {
+                  key: "return_path",
+                  label: "Return-Path :",
+                  badge: rpStatus,
+                  detail: rpPresent
+                    ? `Return-Path (${meta.return_path}) vs From domain (${meta.sender_domain || "unknown"})`
+                    : "No Return-Path header present in this email.",
+                },
+                {
+                  key: "message_id",
+                  label: "Message-ID :",
+                  badge: midStatus,
+                  detail: midPresent
+                    ? `Message-ID: ${meta.message_id}`
+                    : "No Message-ID header present in this email.",
+                },
+                {
+                  key: "display_name",
+                  label: "Display Name :",
+                  badge: dispStatus,
+                  detail: `From: ${meta.sender_display ? `${meta.sender_display} <${meta.sender_email}>` : meta.sender_email || "unknown"}`,
+                },
+              ];
+
+              return (
+                <div className="mt-3 rounded-lg border border-slate-800/80 bg-slate-900/50 p-2.5 text-[11px] space-y-2">
+                  <div className="font-semibold text-slate-200">
+                    Header &amp; Routing Trust
+                  </div>
+
+                  <div className="space-y-1.5 border-t border-slate-800/80 pt-2">
+                    {infoRows.map((row) => {
+                      const isOpen = openHeaderInfo === row.key;
+                      return (
+                        <div key={row.key} className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-slate-400">{row.label}</span>
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-medium ${row.badge.cls}`}
+                              >
+                                {row.badge.text}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOpenHeaderInfo((prev) => (prev === row.key ? "" : row.key))
+                                }
+                                aria-label={`Inspect ${row.label.replace(" :", "")}`}
+                                className={`cursor-pointer rounded p-0.5 transition ${
+                                  isOpen
+                                    ? "bg-blue-500/20 text-blue-300"
+                                    : "text-slate-400 hover:bg-white/10 hover:text-slate-200"
+                                }`}
+                              >
+                                <Info className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                          {isOpen && (
+                            <p className="break-all [overflow-wrap:anywhere] rounded border border-slate-800 bg-[#07090e] px-2.5 py-1.5 font-mono text-[10px] text-slate-300">
+                              {row.detail}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {/* Received Chain Expandable Row */}
+                    <div className="space-y-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setHopsExpanded((prev) => !prev)}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+                      >
+                        <span className="shrink-0 text-slate-400">Received Chain :</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-medium ${hopBadge.cls}`}
+                          >
+                            {hopBadge.text}
+                          </span>
+                          {hopsExpanded ? (
+                            <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                          )}
+                        </span>
+                      </button>
+
+                      {hopsExpanded && (
+                        <div className="space-y-1.5 rounded border border-slate-800 bg-[#07090e] p-2 text-[10px]">
+                          {recAudit?.time_order_note && (
+                            <p
+                              className={`font-medium ${
+                                recAudit.timestamp_order_issue ? "text-amber-300" : "text-slate-300"
+                              }`}
+                            >
+                              {recAudit.time_order_note}
+                            </p>
+                          )}
+                          {hops.length === 0 ? (
+                            <p className="text-slate-500">No Received headers found.</p>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {hops.map((h) => (
+                                <div
+                                  key={h.hop}
+                                  className="rounded border border-slate-800/80 bg-slate-900/40 px-2 py-1.5 font-mono text-[10px]"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-1 text-slate-200">
+                                    <span>
+                                      Hop {h.hop}: {h.from_host} → {h.by_host}
+                                    </span>
+                                    {h.ip && <span className="text-blue-300">{h.ip}</span>}
+                                  </div>
+                                  {h.timestamp && (
+                                    <p className="mt-0.5 text-[9px] text-slate-400">{h.timestamp}</p>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Header Anomalies Expandable Row */}
+                    {anomalies.length > 0 && (
+                      <div className="space-y-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setAnomaliesExpanded((prev) => !prev)}
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+                        >
+                          <span className="shrink-0 text-slate-400">Header Anomalies :</span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span
+                              className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-medium ${
+                                anomalies.length >= 3
+                                  ? "border-red-500/40 bg-red-500/15 text-red-300"
+                                  : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                              }`}
+                            >
+                              {anomalies.length} flagged
+                            </span>
+                            {anomaliesExpanded ? (
+                              <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                            )}
+                          </span>
+                        </button>
+
+                        {anomaliesExpanded && (
+                          <ul className="space-y-1 rounded border border-slate-800 bg-[#07090e] p-2 text-[10px] text-slate-300">
+                            {anomalies.map((item, idx) => (
+                              <li key={idx} className="leading-relaxed">
+                                • {item}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Time-Zone Lie Detector */}
             <div
               className={`mt-3 rounded-xl border p-2.5 text-xs ${
@@ -393,10 +683,6 @@ export default function ProView({
               <div className="flex justify-between gap-2">
                 <span className="text-slate-400">Registrar:</span>
                 <span className="truncate text-slate-200">{domIntel.whois_registrar || "Unknown"}</span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-400">ISP / Org:</span>
-                <span className="truncate text-slate-200">{origin.isp || "Unknown"}</span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-slate-400">AbuseIPDB:</span>
