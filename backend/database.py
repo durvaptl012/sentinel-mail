@@ -96,7 +96,8 @@ def init_db() -> None:
                 campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
                 analysis_source TEXT NOT NULL,
                 full_result_json TEXT NOT NULL,
-                is_demo INTEGER DEFAULT 0
+                is_demo INTEGER DEFAULT 0,
+                content_hash TEXT
             );
 
             CREATE TABLE IF NOT EXISTS case_links (
@@ -123,6 +124,12 @@ def init_db() -> None:
             );
             """
         )
+
+        # Safe migration for existing databases missing content_hash
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(cases)").fetchall()}
+        if "content_hash" not in cols:
+            conn.execute("ALTER TABLE cases ADD COLUMN content_hash TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_cases_content_hash ON cases(content_hash)")
 
         # Default global settings
         defaults = {
@@ -355,6 +362,7 @@ def insert_case(
     analysis_source: str,
     full_result: dict[str, Any],
     is_demo: bool = False,
+    content_hash: str | None = None,
 ) -> dict[str, Any]:
     with get_conn() as conn:
         cur = conn.execute(
@@ -364,8 +372,8 @@ def insert_case(
                 reply_to_email, recipient_email, email_date, ingested_at, expires_at,
                 sha256_hash, fraud_score, attribution_score, classification, source_type,
                 origin_ip, origin_country, origin_city, is_vpn_or_hosting, campaign_id,
-                analysis_source, full_result_json, is_demo
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                analysis_source, full_result_json, is_demo, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 case_code,
@@ -392,11 +400,98 @@ def insert_case(
                 analysis_source,
                 json.dumps(full_result, ensure_ascii=False),
                 1 if is_demo else 0,
+                content_hash,
             ),
         )
         case_id = cur.lastrowid
         row = conn.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
     return dict(row)
+
+
+def get_case_by_content_hash(content_hash: str) -> dict[str, Any] | None:
+    if not content_hash:
+        return None
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM cases WHERE content_hash = ? AND is_demo = 0 ORDER BY id DESC LIMIT 1",
+            (content_hash,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def update_case_in_place(
+    case_id: int,
+    *,
+    source_mode: str,
+    subject: str,
+    sender_display: str,
+    sender_email: str,
+    sender_domain: str,
+    reply_to_email: str,
+    recipient_email: str,
+    email_date: str,
+    ingested_at: str,
+    expires_at: str,
+    sha256_hash: str,
+    fraud_score: int,
+    attribution_score: int,
+    classification: str,
+    source_type: str,
+    origin_ip: str,
+    origin_country: str,
+    origin_city: str,
+    is_vpn_or_hosting: bool,
+    analysis_source: str,
+    full_result: dict[str, Any],
+    content_hash: str | None = None,
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE cases SET
+                source_mode = ?, subject = ?, sender_display = ?, sender_email = ?, sender_domain = ?,
+                reply_to_email = ?, recipient_email = ?, email_date = ?, ingested_at = ?, expires_at = ?,
+                sha256_hash = ?, fraud_score = ?, attribution_score = ?, classification = ?, source_type = ?,
+                origin_ip = ?, origin_country = ?, origin_city = ?, is_vpn_or_hosting = ?,
+                analysis_source = ?, full_result_json = ?, content_hash = ?
+            WHERE id = ?
+            """,
+            (
+                source_mode,
+                subject,
+                sender_display,
+                sender_email,
+                sender_domain,
+                reply_to_email,
+                recipient_email,
+                email_date,
+                ingested_at,
+                expires_at,
+                sha256_hash,
+                fraud_score,
+                attribution_score,
+                classification,
+                source_type,
+                origin_ip,
+                origin_country,
+                origin_city,
+                1 if is_vpn_or_hosting else 0,
+                analysis_source,
+                json.dumps(full_result, ensure_ascii=False),
+                content_hash,
+                case_id,
+            ),
+        )
+        row = conn.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
+    return dict(row)
+
+
+def delete_case_links_for_case(case_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "DELETE FROM case_links WHERE source_case_id = ? OR target_case_id = ?",
+            (case_id, case_id),
+        )
 
 
 def update_case_full_result(case_code: str, full_result: dict[str, Any]) -> None:
@@ -642,16 +737,44 @@ def get_graph_data(case_code: str | None = None, campaign_id: int | None = None)
         }
         for c in case_dicts
     ]
-    edges = [
-        {
-            "id": l["id"],
-            "source": l["source_case_id"],
-            "target": l["target_case_id"],
-            "link_type": l["link_type"],
-            "shared_value": l["shared_value"],
-        }
-        for l in link_dicts
-    ]
+    _TYPE_PRIORITY = {
+        "shared_ip": 0,
+        "shared_reply_to": 1,
+        "shared_url_domain": 2,
+        "shared_domain": 3,
+        "shared_alias": 4,
+    }
+
+    pair_map: dict[tuple[int, int], list[dict[str, str]]] = {}
+    for l in link_dicts:
+        a = min(int(l["source_case_id"]), int(l["target_case_id"]))
+        b = max(int(l["source_case_id"]), int(l["target_case_id"]))
+        if a == b:
+            continue
+        reasons = pair_map.setdefault((a, b), [])
+        item = {"link_type": l["link_type"], "shared_value": l["shared_value"]}
+        if item not in reasons:
+            reasons.append(item)
+
+    edges = []
+    for (src, tgt), reasons in sorted(pair_map.items()):
+        sorted_reasons = sorted(
+            reasons,
+            key=lambda r: (_TYPE_PRIORITY.get(r["link_type"], 99), r["shared_value"]),
+        )
+        primary = sorted_reasons[0]
+        edges.append(
+            {
+                "id": f"{src}-{tgt}",
+                "source": src,
+                "target": tgt,
+                "link_count": len(sorted_reasons),
+                "reasons": sorted_reasons,
+                "primary_type": primary["link_type"],
+                "link_type": primary["link_type"],
+                "shared_value": primary["shared_value"],
+            }
+        )
     return {"nodes": nodes, "edges": edges}
 
 

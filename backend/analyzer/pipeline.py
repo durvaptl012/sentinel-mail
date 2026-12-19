@@ -81,12 +81,15 @@ def run_analysis_pipeline(
         ai_res=ai_res,
     )
 
-    case_code = database.generate_next_case_code()
+    existing_case = database.get_case_by_content_hash(sha256_hash)
+    deduplicated = existing_case is not None
+    case_code = existing_case["case_code"] if existing_case else database.generate_next_case_code()
 
     full_result: dict[str, Any] = {
         "case_code": case_code,
         "source_mode": source_mode,
         "is_demo": False,
+        "deduplicated": deduplicated,
         "pii_masked": effective_mask,
         "analysis_source": ai_res.get("analysis_source", "heuristic_fallback"),
         "chain_of_custody": {
@@ -159,42 +162,72 @@ def run_analysis_pipeline(
         },
     }
 
-    # Layer 4 — Persist Case & Correlate Campaigns
-    inserted = database.insert_case(
-        case_code=case_code,
-        source_mode=source_mode,
-        subject=meta["subject"],
-        sender_display=meta["sender_display"],
-        sender_email=meta["sender_email"],
-        sender_domain=meta["sender_domain"],
-        reply_to_email=meta["reply_to_email"],
-        recipient_email=meta["recipient_email"],
-        email_date=meta["email_date"],
-        ingested_at=ts["utc_iso"],
-        expires_at=expires_iso,
-        sha256_hash=sha256_hash,
-        fraud_score=scores_res["fraud_score"],
-        attribution_score=scores_res["attribution_score"],
-        classification=scores_res["classification"],
-        source_type=scores_res["source_type"],
-        origin_ip=origin_res.get("origin_ip", ""),
-        origin_country=origin_res.get("country", "Unknown"),
-        origin_city=origin_res.get("city", "Unknown"),
-        is_vpn_or_hosting=bool(origin_res.get("is_vpn_or_hosting")),
-        campaign_id=None,
-        analysis_source=ai_res.get("analysis_source", "heuristic_fallback"),
-        full_result=full_result,
-        is_demo=False,
-    )
+    # Layer 4 — Persist Case (or refresh in place if exact content_hash exists) & Correlate Campaigns
+    if existing_case:
+        database.delete_case_links_for_case(existing_case["id"])
+        persisted = database.update_case_in_place(
+            existing_case["id"],
+            source_mode=source_mode,
+            subject=meta["subject"],
+            sender_display=meta["sender_display"],
+            sender_email=meta["sender_email"],
+            sender_domain=meta["sender_domain"],
+            reply_to_email=meta["reply_to_email"],
+            recipient_email=meta["recipient_email"],
+            email_date=meta["email_date"],
+            ingested_at=ts["utc_iso"],
+            expires_at=expires_iso,
+            sha256_hash=sha256_hash,
+            fraud_score=scores_res["fraud_score"],
+            attribution_score=scores_res["attribution_score"],
+            classification=scores_res["classification"],
+            source_type=scores_res["source_type"],
+            origin_ip=origin_res.get("origin_ip", ""),
+            origin_country=origin_res.get("country", "Unknown"),
+            origin_city=origin_res.get("city", "Unknown"),
+            is_vpn_or_hosting=bool(origin_res.get("is_vpn_or_hosting")),
+            analysis_source=ai_res.get("analysis_source", "heuristic_fallback"),
+            full_result=full_result,
+            content_hash=sha256_hash,
+        )
+    else:
+        persisted = database.insert_case(
+            case_code=case_code,
+            source_mode=source_mode,
+            subject=meta["subject"],
+            sender_display=meta["sender_display"],
+            sender_email=meta["sender_email"],
+            sender_domain=meta["sender_domain"],
+            reply_to_email=meta["reply_to_email"],
+            recipient_email=meta["recipient_email"],
+            email_date=meta["email_date"],
+            ingested_at=ts["utc_iso"],
+            expires_at=expires_iso,
+            sha256_hash=sha256_hash,
+            fraud_score=scores_res["fraud_score"],
+            attribution_score=scores_res["attribution_score"],
+            classification=scores_res["classification"],
+            source_type=scores_res["source_type"],
+            origin_ip=origin_res.get("origin_ip", ""),
+            origin_country=origin_res.get("country", "Unknown"),
+            origin_city=origin_res.get("city", "Unknown"),
+            is_vpn_or_hosting=bool(origin_res.get("is_vpn_or_hosting")),
+            campaign_id=None,
+            analysis_source=ai_res.get("analysis_source", "heuristic_fallback"),
+            full_result=full_result,
+            is_demo=False,
+            content_hash=sha256_hash,
+        )
 
-    campaign_info = correlate_and_link_case(inserted, full_result)
+    campaign_info = correlate_and_link_case(persisted, full_result)
     full_result["campaign"] = campaign_info
     database.update_case_full_result(case_code, full_result)
 
     event_name = "EMAIL_SCANNED_IMAP" if source_mode == "live_imap" else "EMAIL_SCANNED_EML"
+    action_verb = "Refreshed duplicate" if deduplicated else "Scanned"
     database.log_audit(
         event_name,
-        f"Scanned '{meta['subject'][:60]}' via {source_mode} -> {scores_res['classification']} ({scores_res['fraud_score']}/100).",
+        f"{action_verb} '{meta['subject'][:60]}' via {source_mode} -> {scores_res['classification']} ({scores_res['fraud_score']}/100).",
         case_code=case_code,
     )
 

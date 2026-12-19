@@ -60,7 +60,7 @@ export default function App() {
   }, []);
 
   const refreshWorkspaceData = useCallback(
-    async (preferredCaseCode = null, currentMask = maskPii) => {
+    async (preferredCaseCode = null, currentMask = maskPii, targetTab = activeTab) => {
       try {
         const [casesRes, campsRes, intelRes, logsRes] = await Promise.all([
           api.getCases({ limit: 100 }),
@@ -80,7 +80,7 @@ export default function App() {
             const detail = await api.getCaseDetail(targetCode, currentMask);
             setActiveCase(detail);
             const g = await api.getGraph(
-              activeTab === "campaigns"
+              targetTab === "campaigns"
                 ? { campaignId: selectedCampaignId }
                 : { caseCode: targetCode }
             );
@@ -429,7 +429,7 @@ export default function App() {
             onSelectTab={(tab) => {
               setActiveTab(tab);
               setScreen("workspace");
-              refreshWorkspaceData(activeCase?.case_code, maskPii);
+              refreshWorkspaceData(activeCase?.case_code, maskPii, tab);
             }}
             viewMode={viewMode}
             onToggleViewMode={handleToggleViewMode}

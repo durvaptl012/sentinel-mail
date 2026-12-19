@@ -13,9 +13,17 @@ _GENERIC_EMAIL_DOMAINS = {
     "icloud.com", "proton.me", "protonmail.com", "aol.com",
 }
 _GENERIC_URL_DOMAINS = {
-    "google.com", "www.google.com", "linkedin.com", "facebook.com",
+    "google.com", "linkedin.com", "facebook.com",
     "twitter.com", "x.com", "youtube.com", "microsoft.com",
+    "c.gle", "goo.gl", "gstatic.com", "googleapis.com",
 }
+
+
+def _is_generic_url_domain(dom: str) -> bool:
+    if not dom:
+        return True
+    d = dom.lower().strip().rstrip(".")
+    return any(d == g or d.endswith(f".{g}") for g in _GENERIC_URL_DOMAINS)
 
 
 def _extract_indicators(result_json: dict[str, Any]) -> dict[str, Any]:
@@ -26,11 +34,11 @@ def _extract_indicators(result_json: dict[str, Any]) -> dict[str, Any]:
     url_domains: set[str] = set()
     for u in payloads.get("urls", []):
         dom = (u.get("domain") or "").lower().strip()
-        if dom and dom not in _GENERIC_URL_DOMAINS and dom != "upi-payment-uri":
+        if dom and not _is_generic_url_domain(dom) and dom != "upi-payment-uri":
             url_domains.add(dom)
     for q in payloads.get("qr_codes", []):
         dom = (q.get("domain") or "").lower().strip()
-        if dom and dom not in _GENERIC_URL_DOMAINS:
+        if dom and not _is_generic_url_domain(dom):
             url_domains.add(dom)
         if q.get("kind") == "upi_payment":
             vpa = (q.get("upi_details", {}).get("payee_vpa") or "").lower().strip()
