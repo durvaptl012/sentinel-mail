@@ -163,7 +163,7 @@ export default function TopBar({
               <div className="inline-flex items-center gap-2 rounded-full border border-blue-500/25 bg-blue-500/10 px-3 py-1 text-blue-300">
                 <span className="h-2 w-2 rounded-full bg-blue-400" />
                 <span className="font-mono text-[11px]">
-                  QUICK .EML SCAN MODE (No Login Required)
+                  QUICK EMAIL (.EML) SCAN
                 </span>
               </div>
             )}

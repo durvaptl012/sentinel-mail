@@ -80,14 +80,14 @@ export default function WelcomeDoors({
               </span>
             </div>
             <h2 className="text-lg font-semibold text-white">
-              Quick Scan (.eml File)
+              Quick Scan (Email / .eml)
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-slate-400">
-              For occasional / private checks. Drag &amp; drop a single suspicious{" "}
+              For occasional / private checks. Drag &amp; drop a single saved email (
               <code className="rounded bg-white/10 px-1 py-0.5 font-mono text-xs text-slate-200">
                 .eml
-              </code>{" "}
-              file or paste raw headers. No inbox login needed.
+              </code>
+              ) file or paste raw headers. No inbox login needed.
             </p>
           </div>
 
@@ -97,7 +97,7 @@ export default function WelcomeDoors({
             className="mt-6 inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-[0_0_24px_rgba(37,99,235,0.35)] transition hover:bg-blue-500"
           >
             <FileUp className="h-4 w-4" />
-            Upload .eml File
+            Upload Email (.eml)
           </button>
         </SpotlightCard>
 

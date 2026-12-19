@@ -1,13 +1,19 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
+  Download,
   ExternalLink,
   Eye,
+  Info,
   Link2,
   Loader2,
+  Maximize2,
   Paperclip,
   QrCode,
   ShieldAlert,
+  ShieldCheck,
+  X,
 } from "lucide-react";
 import { api } from "../api";
 import SpotlightCard from "./SpotlightCard";
@@ -19,6 +25,47 @@ export default function PayloadPanel({ caseData }) {
   const attachments = payloads.attachments || [];
 
   const [scanState, setScanState] = useState({});
+  const [activePreview, setActivePreview] = useState(null);
+  const [downloading, setDownloading] = useState(false);
+
+  useEffect(() => {
+    if (!activePreview) return undefined;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setActivePreview(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [activePreview]);
+
+  const handleDownloadScreenshot = async (imageUrl) => {
+    if (!imageUrl || downloading) return;
+    setDownloading(true);
+    try {
+      const resp = await fetch(imageUrl);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = "sentinel-mail-preview.png";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(objUrl);
+    } catch {
+      window.open(imageUrl, "_blank", "noopener,noreferrer");
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   const handleCapturePreview = async (url) => {
     setScanState((prev) => ({ ...prev, [url]: { loading: true } }));
@@ -213,11 +260,38 @@ export default function PayloadPanel({ caseData }) {
                     <div className="mt-2.5 rounded-lg border border-white/10 bg-black/40 p-2.5">
                       {st.data.screenshot_url ? (
                         <div className="space-y-2">
-                          <img
-                            src={st.data.screenshot_url}
-                            alt="Safe urlscan.io remote preview"
-                            className="max-h-40 w-full rounded border border-white/10 object-cover"
-                          />
+                          <div className="group relative overflow-hidden rounded border border-white/10 bg-[#06080d]">
+                            <img
+                              src={st.data.screenshot_url}
+                              alt="Safe urlscan.io remote preview"
+                              onClick={() =>
+                                setActivePreview({
+                                  imageUrl: st.data.screenshot_url,
+                                  pageUrl: u.final_url,
+                                  reportUrl: st.data.report_url || "",
+                                })
+                              }
+                              className="max-h-40 w-full cursor-zoom-in object-cover transition duration-200 group-hover:brightness-90"
+                            />
+                            <button
+                              type="button"
+                              aria-label="Open preview image in full screen"
+                              onClick={() =>
+                                setActivePreview({
+                                  imageUrl: st.data.screenshot_url,
+                                  pageUrl: u.final_url,
+                                  reportUrl: st.data.report_url || "",
+                                })
+                              }
+                              className="absolute right-2 top-2 cursor-pointer rounded-lg border border-white/20 bg-[#0b0e16]/85 p-1.5 text-slate-200 shadow-lg backdrop-blur-md transition hover:border-blue-400/60 hover:bg-[#111827] hover:text-white hover:shadow-[0_0_14px_rgba(59,130,246,0.45)]"
+                            >
+                              <Maximize2 className="h-3.5 w-3.5" />
+                            </button>
+                            <div className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md border border-white/15 bg-[#0b0e16]/90 px-2 py-0.5 text-[10px] font-medium text-slate-200 opacity-0 shadow-md backdrop-blur-md transition-opacity duration-150 group-hover:opacity-100">
+                              <Maximize2 className="h-2.5 w-2.5 text-blue-300" />
+                              <span>Click to expand</span>
+                            </div>
+                          </div>
                           {st.data.report_url && (
                             <a
                               href={st.data.report_url}
@@ -244,6 +318,98 @@ export default function PayloadPanel({ caseData }) {
           </div>
         )}
       </SpotlightCard>
+
+      {activePreview &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Safe Webpage Preview Lightbox"
+            onClick={() => setActivePreview(null)}
+            className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0b0e16] shadow-2xl"
+            >
+              {/* Modal Top Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#0e131f] px-5 py-3.5">
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-emerald-500/35 bg-emerald-500/15 text-emerald-400">
+                    <ShieldCheck className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <h3 className="shrink-0 text-sm font-semibold text-white">
+                        Safe Webpage Preview
+                      </h3>
+                      <span className="text-slate-500">·</span>
+                      <span className="min-w-0 truncate font-mono text-xs text-slate-400">
+                        {activePreview.pageUrl}
+                      </span>
+                    </div>
+                    <span className="mt-1 inline-block rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wide text-emerald-300">
+                      ISOLATED SANDBOX SNAPSHOT
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={downloading}
+                    onClick={() => handleDownloadScreenshot(activePreview.imageUrl)}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/[0.12] hover:text-white disabled:opacity-60"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{downloading ? "Downloading..." : "Download Screenshot"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActivePreview(null)}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-red-500/35 bg-red-500/12 px-3 py-1.5 text-xs font-medium text-red-200 transition hover:bg-red-500/25 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>Close (Esc)</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Modal Center Area */}
+              <div className="flex flex-1 items-center justify-center overflow-auto bg-[#06080d] p-5">
+                <img
+                  src={activePreview.imageUrl}
+                  alt="Isolated urlscan.io webpage screenshot"
+                  className="max-h-[68vh] max-w-full rounded-lg border border-white/10 object-contain shadow-xl"
+                />
+              </div>
+
+              {/* Modal Bottom Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#0e131f] px-5 py-3">
+                <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <Info className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <span>
+                    Isolated urlscan.io sandbox capture · Static image — safe to inspect
+                  </span>
+                </div>
+
+                {activePreview.reportUrl && (
+                  <a
+                    href={activePreview.reportUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-500"
+                  >
+                    <span>View full urlscan.io sandbox report</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
