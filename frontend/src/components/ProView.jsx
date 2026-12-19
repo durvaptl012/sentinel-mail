@@ -94,6 +94,7 @@ export default function ProView({
   const [openHeaderInfo, setOpenHeaderInfo] = useState("");
   const [hopsExpanded, setHopsExpanded] = useState(false);
   const [anomaliesExpanded, setAnomaliesExpanded] = useState(false);
+  const [dnsExpanded, setDnsExpanded] = useState(false);
 
   const filteredFeed = cases.filter((c) => {
     if (!feedSearch.trim()) return true;
@@ -665,25 +666,49 @@ export default function ProView({
               <p className="mt-1 text-[11px] leading-relaxed">{tz.note}</p>
             </div>
 
-            <div className="mt-3 space-y-1.5 rounded-xl border border-white/[0.07] bg-[#07090e] p-3 text-[11px]">
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Domain Age:</span>
-                <span
-                  className={`font-mono font-semibold ${
-                    domIntel.domain_age_days != null && domIntel.domain_age_days < 30
-                      ? "text-red-400"
-                      : domIntel.domain_age_days != null && domIntel.domain_age_days < 90
-                      ? "text-amber-400"
-                      : "text-slate-200"
-                  }`}
-                >
-                  {domIntel.domain_age_days != null ? `${domIntel.domain_age_days} days` : "Unavailable"}
+            <div className="mt-3 space-y-2 rounded-xl border border-white/[0.07] bg-[#07090e] p-3 text-[11px]">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="shrink-0 text-slate-400">Domain Age :</span>
+                <span className="flex flex-wrap items-center justify-end gap-1.5 text-right">
+                  <span
+                    className={`font-mono font-semibold ${
+                      domIntel.domain_age_days != null && domIntel.domain_age_days < 30
+                        ? "text-red-400"
+                        : domIntel.domain_age_days != null && domIntel.domain_age_days < 90
+                        ? "text-amber-400"
+                        : "text-slate-200"
+                    }`}
+                  >
+                    {domIntel.domain_age_days != null
+                      ? domIntel.domain_age_days >= 365
+                        ? `${Math.floor(domIntel.domain_age_days / 365)} yrs${
+                            domIntel.creation_date ? ` (${domIntel.creation_date})` : ""
+                          }`
+                        : `${domIntel.domain_age_days} days${
+                            domIntel.creation_date ? ` (${domIntel.creation_date})` : ""
+                          }`
+                      : "Unavailable"}
+                  </span>
+                  {domIntel.lookup_source === "demo_simulated" && (
+                    <span className="rounded border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[9px] text-blue-300">
+                      Demo
+                    </span>
+                  )}
                 </span>
               </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-400">Registrar:</span>
-                <span className="truncate text-slate-200">{domIntel.whois_registrar || "Unknown"}</span>
+
+              <div className="flex items-baseline justify-between gap-3">
+                <span className="shrink-0 text-slate-400">Registrar :</span>
+                <span className="flex flex-wrap items-center justify-end gap-1.5 break-words text-right text-slate-200">
+                  <span>{domIntel.whois_registrar || "Unknown"}</span>
+                  {(domIntel.lookup_source === "rdap" || domIntel.lookup_source === "whois") && (
+                    <span className="rounded border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[9px] uppercase text-blue-300">
+                      {domIntel.lookup_source}
+                    </span>
+                  )}
+                </span>
               </div>
+
               <div className="flex justify-between gap-2">
                 <span className="text-slate-400">AbuseIPDB:</span>
                 <span className="font-mono text-slate-200">
@@ -692,6 +717,108 @@ export default function ProView({
                     : abuse.status || "not_configured"}
                 </span>
               </div>
+
+              {/* Collapsible DNS & Hosting Records */}
+              {(() => {
+                const dnsRows = [];
+                if (
+                  domIntel.queried_domain &&
+                  domIntel.domain &&
+                  domIntel.queried_domain.toLowerCase() !== domIntel.domain.toLowerCase()
+                ) {
+                  dnsRows.push({ label: "Queried Domain :", value: domIntel.queried_domain, mono: true });
+                }
+                if (domIntel.mx_records?.length) {
+                  dnsRows.push({ label: "MX Records :", value: domIntel.mx_records.join(", "), mono: true });
+                }
+                if (domIntel.a_records?.length) {
+                  dnsRows.push({ label: "A Records :", value: domIntel.a_records.join(", "), mono: true });
+                }
+                if (domIntel.ns_records?.length) {
+                  dnsRows.push({ label: "Nameservers (NS) :", value: domIntel.ns_records.join(", "), mono: true, wordWrap: true });
+                }
+                if (domIntel.spf_record) {
+                  dnsRows.push({ label: "SPF (DNS) :", value: domIntel.spf_record, mono: true, wordWrap: true });
+                }
+                if (domIntel.dmarc_record) {
+                  dnsRows.push({ label: "DMARC (DNS) :", value: domIntel.dmarc_record, mono: true, wordWrap: true });
+                }
+                if (domIntel.ptr_hostname) {
+                  dnsRows.push({ label: "Reverse DNS (PTR) :", value: domIntel.ptr_hostname, mono: true });
+                }
+                if (domIntel.hosting_clue) {
+                  dnsRows.push({ label: "Hosting / Provider :", value: domIntel.hosting_clue, mono: false });
+                }
+                if (domIntel.abuse_email) {
+                  dnsRows.push({ label: "Abuse Email :", value: domIntel.abuse_email, mono: true });
+                }
+                if (domIntel.lookalike_match || domIntel.has_risky_tld) {
+                  const parts = [];
+                  if (domIntel.lookalike_match) parts.push(`Lookalike of ${domIntel.lookalike_match}`);
+                  if (domIntel.has_risky_tld) parts.push("High-risk TLD");
+                  dnsRows.push({
+                    label: "Lookalike / TLD :",
+                    value: parts.join(" · "),
+                    mono: false,
+                    warn: true,
+                  });
+                }
+
+                return (
+                  <div className="border-t border-white/[0.06] pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setDnsExpanded((prev) => !prev)}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+                    >
+                      <span className="shrink-0 font-medium text-slate-300">
+                        DNS &amp; Hosting Records
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-medium ${
+                            dnsRows.length > 0
+                              ? "border-slate-700/90 bg-slate-800/75 text-slate-200"
+                              : "border-slate-700/70 bg-slate-800/50 text-slate-400"
+                          }`}
+                        >
+                          {dnsRows.length > 0 ? `${dnsRows.length} found` : "Unavailable"}
+                        </span>
+                        {dnsExpanded ? (
+                          <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                        )}
+                      </span>
+                    </button>
+
+                    {dnsExpanded && (
+                      <div className="mt-2 space-y-1.5 rounded-lg border border-slate-800 bg-slate-900/50 p-2.5 text-[10px]">
+                        {dnsRows.length === 0 ? (
+                          <p className="text-slate-400">No DNS or hosting records available.</p>
+                        ) : (
+                          dnsRows.map((row) => (
+                            <div key={row.label} className="flex items-baseline justify-between gap-3">
+                              <span className="shrink-0 whitespace-nowrap text-slate-400">
+                                {row.label}
+                              </span>
+                              <span
+                                className={`text-right ${
+                                  row.mono ? "font-mono" : ""
+                                } ${
+                                  row.mono && !row.wordWrap ? "break-all" : "break-words"
+                                } ${row.warn ? "text-amber-300" : "text-slate-200"}`}
+                              >
+                                {row.value}
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </SpotlightCard>
 

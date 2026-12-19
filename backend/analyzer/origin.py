@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import dns.resolver
+import dns.reversename
 import httpx
 import whois
 
@@ -197,7 +198,7 @@ def _geolocate_ip(ip_str: str) -> dict[str, Any]:
         "demo_simulated": False,
     }
     try:
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=6.0) as client:
             resp = client.get(url)
             if resp.status_code == 200:
                 data = resp.json()
@@ -232,7 +233,43 @@ def _geolocate_ip(ip_str: str) -> dict[str, Any]:
     except Exception as exc:
         logger.debug("ip-api lookup failed for %s: %s", ip_str, exc)
 
-    _IP_GEO_CACHE[ip_str] = (now, result)
+    # Free HTTPS fallback (ipwho.is) if ip-api.com failed or timed out
+    if not result["geo_lookup_ok"]:
+        try:
+            with httpx.Client(timeout=6.0) as client:
+                r2 = client.get(f"https://ipwho.is/{ip_str}")
+                if r2.status_code == 200:
+                    d2 = r2.json()
+                    if d2.get("success"):
+                        conn = d2.get("connection") or {}
+                        tz_obj = d2.get("timezone") or {}
+                        isp = conn.get("isp") or ""
+                        org = conn.get("org") or conn.get("domain") or ""
+                        asn = str(conn.get("asn") or "")
+                        combined = f"{isp} {org} {asn}".lower()
+                        vps_hit = any(kw in combined for kw in _VPS_KEYWORDS)
+                        result = {
+                            "origin_ip": ip_str,
+                            "country": d2.get("country") or "Unknown",
+                            "region": d2.get("region") or "",
+                            "city": d2.get("city") or "Unknown",
+                            "lat": d2.get("latitude"),
+                            "lon": d2.get("longitude"),
+                            "timezone": tz_obj.get("id") or "",
+                            "isp": isp or "Unknown",
+                            "org": org or (f"AS{asn}" if asn else ""),
+                            "is_vpn_or_hosting": vps_hit,
+                            "proxy_flag": None,
+                            "hosting_flag": None,
+                            "geo_lookup_ok": True,
+                            "demo_simulated": False,
+                        }
+        except Exception as exc:
+            logger.debug("ipwho.is fallback failed for %s: %s", ip_str, exc)
+
+    # Only cache successful lookups so transient timeouts never poison results for 1 hour
+    if result["geo_lookup_ok"]:
+        _IP_GEO_CACHE[ip_str] = (now, result)
     return dict(result)
 
 
@@ -296,12 +333,241 @@ def detect_lookalike_domain(domain: str) -> tuple[str | None, str | None, bool]:
     return None, None, False
 
 
-def _lookup_domain_intel(domain: str, is_demo_email: bool) -> dict[str, Any]:
+_MULTI_PART_SUFFIXES = {
+    "co.in", "ac.in", "org.in", "gov.in", "net.in",
+    "co.uk", "org.uk", "com.au", "net.au", "co.nz", "co.jp", "com.br",
+}
+
+
+def _get_registrable_domain(domain: str) -> str:
+    clean = (domain or "").strip().lower().rstrip(".")
+    if not clean or "." not in clean:
+        return clean
+    parts = [p for p in clean.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    last_two = ".".join(parts[-2:])
+    if last_two in _MULTI_PART_SUFFIXES and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last_two
+
+
+def _extract_vcard_field(entity: dict[str, Any], field_name: str) -> str | None:
+    vcard = entity.get("vcardArray")
+    if not isinstance(vcard, list) or len(vcard) < 2 or not isinstance(vcard[1], list):
+        return None
+    for item in vcard[1]:
+        if isinstance(item, list) and len(item) >= 4 and str(item[0]).lower() == field_name:
+            val = item[3]
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _query_rdap_domain(root_domain: str) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "creation_date": None,
+        "domain_age_days": None,
+        "registrar": None,
+        "abuse_email": None,
+    }
+    if not root_domain or root_domain.endswith(".example"):
+        return out
+    try:
+        with httpx.Client(follow_redirects=True, timeout=7.0) as client:
+            resp = client.get(
+                f"https://rdap.org/domain/{root_domain}",
+                headers={
+                    "User-Agent": "SentinelMail-Forensics/1.0",
+                    "Accept": "application/rdap+json, application/json",
+                },
+            )
+        if resp.status_code != 200:
+            return out
+        data = resp.json()
+    except Exception as exc:
+        logger.debug("RDAP lookup failed for %s: %s", root_domain, exc)
+        return out
+
+    # 1. Registration date
+    for ev in data.get("events", []) or []:
+        if not isinstance(ev, dict):
+            continue
+        if str(ev.get("eventAction") or "").lower() == "registration" and ev.get("eventDate"):
+            raw_date = str(ev["eventDate"]).strip()
+            try:
+                dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                out["creation_date"] = dt.strftime("%Y-%m-%d")
+                out["domain_age_days"] = max(0, (datetime.now(timezone.utc) - dt).days)
+                break
+            except Exception:
+                continue
+
+    # 2. Registrar & abuse email
+    def _scan_entities(entities: list[Any]) -> None:
+        for ent in entities:
+            if not isinstance(ent, dict):
+                continue
+            roles = [str(r).lower() for r in (ent.get("roles") or [])]
+            if "registrar" in roles and not out["registrar"]:
+                fn = _extract_vcard_field(ent, "fn")
+                if not fn:
+                    fn = str(ent.get("handle") or "").strip() or None
+                if not fn:
+                    for pid in ent.get("publicIds", []) or []:
+                        if isinstance(pid, dict) and pid.get("identifier"):
+                            fn = str(pid["identifier"]).strip()
+                            break
+                if fn:
+                    out["registrar"] = fn[:120]
+            if "abuse" in roles and not out["abuse_email"]:
+                em = _extract_vcard_field(ent, "email")
+                if em:
+                    out["abuse_email"] = em
+            nested = ent.get("entities")
+            if isinstance(nested, list) and nested:
+                _scan_entities(nested)
+
+    _scan_entities(data.get("entities") or [])
+    return out
+
+
+def _infer_hosting_clue(
+    mx_records: list[str],
+    ns_records: list[str],
+    ptr_hostname: str | None,
+) -> str | None:
+    joined = " ".join(
+        [*mx_records, *ns_records, ptr_hostname or ""]
+    ).lower()
+    if not joined.strip():
+        return None
+    providers = [
+        (("smtp.google.com", "aspmx.l.google.com", "googlemail.com", ".google.com", "1e100.net", "ns1.google.com"), "Google Mail / Google Workspace"),
+        (("mail.protection.outlook.com", "outlook.com", "office365", "microsoft.com"), "Microsoft 365"),
+        (("cloudflare.com", "cloudflare.net", "ns.cloudflare.com"), "Cloudflare DNS"),
+        (("amazonses.com", "amazonaws.com", "awsdns"), "Amazon SES / AWS"),
+        (("zoho.com", "zoho.in", "zohomail"), "Zoho Mail"),
+        (("protonmail.ch", "proton.me", "protonmail"), "Proton Mail"),
+        (("fastmail.com", "messagingengine.com"), "Fastmail"),
+        (("sendgrid.net", "sendgrid.com"), "SendGrid"),
+        (("mailgun.org", "mailgun.net"), "Mailgun"),
+        (("domaincontrol.com", "secureserver.net", "godaddy.com"), "GoDaddy"),
+        (("registrar-servers.com", "namecheap.com"), "Namecheap"),
+    ]
+    for keywords, label in providers:
+        if any(kw in joined for kw in keywords):
+            return label
+    return None
+
+
+def _lookup_dns_and_ptr(
+    domain: str,
+    root_domain: str,
+    origin_ip: str | None,
+) -> dict[str, Any]:
+    import socket
+
+    resolver = dns.resolver.Resolver()
+    resolver.lifetime = 5.0
+
+    def _query_a(target: str) -> list[str]:
+        try:
+            ans = resolver.resolve(target, "A")
+            return [str(r.address) for r in ans][:6]
+        except Exception:
+            return []
+
+    def _query_mx(target: str) -> list[str]:
+        try:
+            ans = resolver.resolve(target, "MX")
+            return [f"{r.preference} {str(r.exchange).rstrip('.')}" for r in ans][:5]
+        except Exception:
+            return []
+
+    def _query_txt_prefix(target: str, prefix: str) -> str | None:
+        try:
+            ans = resolver.resolve(target, "TXT")
+            for r in ans:
+                txt = "".join(
+                    s.decode("utf-8", errors="replace") if isinstance(s, bytes) else str(s)
+                    for s in r.strings
+                ).strip().strip('"').strip()
+                if txt.lower().startswith(prefix.lower()):
+                    return txt[:280]
+        except Exception:
+            pass
+        return None
+
+    a_records = _query_a(domain)
+    if not a_records and root_domain != domain:
+        a_records = _query_a(root_domain)
+
+    mx_records = _query_mx(domain)
+    if not mx_records and root_domain != domain:
+        mx_records = _query_mx(root_domain)
+
+    ns_records: list[str] = []
+    try:
+        ans_ns = resolver.resolve(root_domain, "NS")
+        ns_records = [str(r.target).rstrip(".") for r in ans_ns][:6]
+    except Exception:
+        ns_records = []
+
+    spf_record = _query_txt_prefix(root_domain, "v=spf1")
+    if not spf_record and domain != root_domain:
+        spf_record = _query_txt_prefix(domain, "v=spf1")
+
+    dmarc_record = _query_txt_prefix(f"_dmarc.{root_domain}", "v=DMARC1")
+
+    ptr_hostname: str | None = None
+    if origin_ip and _is_public_or_demo_ip(origin_ip) and not _is_rfc5737(origin_ip):
+        try:
+            rev = dns.reversename.from_address(origin_ip)
+            ans_ptr = resolver.resolve(rev, "PTR")
+            for r in ans_ptr:
+                ptr_hostname = str(r.target).rstrip(".")
+                break
+        except Exception:
+            try:
+                host, _, _ = socket.gethostbyaddr(origin_ip)
+                if host:
+                    ptr_hostname = host.rstrip(".")
+            except Exception:
+                ptr_hostname = None
+
+    hosting_clue = _infer_hosting_clue(mx_records, ns_records, ptr_hostname)
+    return {
+        "a_records": a_records,
+        "mx_records": mx_records,
+        "ns_records": ns_records,
+        "spf_record": spf_record,
+        "dmarc_record": dmarc_record,
+        "ptr_hostname": ptr_hostname,
+        "hosting_clue": hosting_clue,
+    }
+
+
+def _lookup_domain_intel(
+    domain: str,
+    is_demo_email: bool = False,
+    origin_ip: str | None = None,
+) -> dict[str, Any]:
     if not domain:
         return {
             "domain": "",
+            "queried_domain": "",
+            "lookup_source": "unavailable",
             "mx_records": [],
-            "whois_registrar": "Unknown",
+            "a_records": [],
+            "ns_records": [],
+            "spf_record": None,
+            "dmarc_record": None,
+            "ptr_hostname": None,
+            "hosting_clue": None,
+            "whois_registrar": "Unavailable (lookup failed/redacted)",
             "creation_date": None,
             "domain_age_days": None,
             "abuse_email": "",
@@ -310,6 +576,7 @@ def _lookup_domain_intel(domain: str, is_demo_email: bool) -> dict[str, Any]:
             "has_risky_tld": False,
         }
 
+    root_domain = _get_registrable_domain(domain)
     lookalike_match, lookalike_reason, has_risky_tld = detect_lookalike_domain(domain)
 
     # Synthetic/demo domains return deterministic clean intel without slow failing network lookups
@@ -317,7 +584,15 @@ def _lookup_domain_intel(domain: str, is_demo_email: bool) -> dict[str, Any]:
         if domain == "college.edu":
             return {
                 "domain": domain,
+                "queried_domain": root_domain,
+                "lookup_source": "demo_simulated",
                 "mx_records": ["10 mx1.college.edu", "20 mx2.college.edu"],
+                "a_records": [],
+                "ns_records": [],
+                "spf_record": None,
+                "dmarc_record": None,
+                "ptr_hostname": None,
+                "hosting_clue": None,
                 "whois_registrar": "EDUCAUSE Academic Registry",
                 "creation_date": "1998-04-12",
                 "domain_age_days": 10476,
@@ -328,7 +603,15 @@ def _lookup_domain_intel(domain: str, is_demo_email: bool) -> dict[str, Any]:
             }
         return {
             "domain": domain,
+            "queried_domain": root_domain,
+            "lookup_source": "demo_simulated",
             "mx_records": [f"10 mail.{domain}"],
+            "a_records": [],
+            "ns_records": [],
+            "spf_record": None,
+            "dmarc_record": None,
+            "ptr_hostname": None,
+            "hosting_clue": None,
             "whois_registrar": "CheapName Offshore Registrar (Demo)",
             "creation_date": "2026-12-08",
             "domain_age_days": 9,
@@ -338,61 +621,91 @@ def _lookup_domain_intel(domain: str, is_demo_email: bool) -> dict[str, Any]:
             "has_risky_tld": has_risky_tld,
         }
 
+    cache_key = f"{domain.lower()}|{origin_ip or ''}"
     now = time.time()
-    cached = _DOMAIN_INTEL_CACHE.get(domain)
+    cached = _DOMAIN_INTEL_CACHE.get(cache_key)
     if cached and now - cached[0] < _CACHE_TTL_SECONDS:
         return dict(cached[1])
 
-    mx_records: list[str] = []
-    try:
-        resolver = dns.resolver.Resolver()
-        resolver.lifetime = 4.0
-        answers = resolver.resolve(domain, "MX")
-        mx_records = [f"{r.preference} {str(r.exchange).rstrip('.')}" for r in answers][:5]
-    except Exception:
-        mx_records = []
+    if is_demo_email or domain.lower().endswith(".example"):
+        dns_info = {
+            "a_records": [],
+            "mx_records": [],
+            "ns_records": [],
+            "spf_record": None,
+            "dmarc_record": None,
+            "ptr_hostname": None,
+            "hosting_clue": None,
+        }
+    else:
+        dns_info = _lookup_dns_and_ptr(domain, root_domain, origin_ip)
 
-    registrar = "Unavailable / Privacy Protected"
+    registrar: str | None = None
     creation_date_str: str | None = None
     domain_age_days: int | None = None
     abuse_email = ""
+    lookup_source = "unavailable"
 
-    def _run_whois() -> Any:
-        return whois.whois(domain)
+    # 1. Try HTTPS RDAP first on registrable root domain
+    if not domain.lower().endswith(".example"):
+        rdap = _query_rdap_domain(root_domain)
+        if rdap.get("creation_date") or rdap.get("registrar"):
+            creation_date_str = rdap.get("creation_date")
+            domain_age_days = rdap.get("domain_age_days")
+            registrar = rdap.get("registrar")
+            abuse_email = rdap.get("abuse_email") or ""
+            lookup_source = "rdap"
 
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            fut = pool.submit(_run_whois)
-            w = fut.result(timeout=5.0)
-        if w:
-            if getattr(w, "registrar", None):
-                registrar = str(w.registrar)[:120]
-            cdate = getattr(w, "creation_date", None)
-            if isinstance(cdate, list) and cdate:
-                cdate = cdate[0]
-            if isinstance(cdate, datetime):
-                if cdate.tzinfo is None:
-                    cdate = cdate.replace(tzinfo=timezone.utc)
-                creation_date_str = cdate.strftime("%Y-%m-%d")
-                domain_age_days = max(0, (datetime.now(timezone.utc) - cdate).days)
-            emails = getattr(w, "emails", None)
-            if isinstance(emails, str):
-                emails = [emails]
-            if isinstance(emails, list):
-                abuse_candidates = [e for e in emails if isinstance(e, str) and "abuse" in e.lower()]
-                if abuse_candidates:
-                    abuse_email = abuse_candidates[0].strip()
-                elif emails:
-                    abuse_email = str(emails[0]).strip()
-    except Exception as exc:
-        logger.debug("WHOIS lookup fallback for %s: %s", domain, exc)
+    # 2. Fall back to port-43 python-whois if RDAP returned neither registration date nor registrar
+    if lookup_source == "unavailable" and not domain.lower().endswith(".example"):
+        def _run_whois() -> Any:
+            return whois.whois(root_domain)
 
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(_run_whois)
+                w = fut.result(timeout=4.0)
+            if w:
+                if getattr(w, "registrar", None):
+                    registrar = str(w.registrar)[:120]
+                cdate = getattr(w, "creation_date", None)
+                if isinstance(cdate, list) and cdate:
+                    cdate = cdate[0]
+                if isinstance(cdate, datetime):
+                    if cdate.tzinfo is None:
+                        cdate = cdate.replace(tzinfo=timezone.utc)
+                    creation_date_str = cdate.strftime("%Y-%m-%d")
+                    domain_age_days = max(0, (datetime.now(timezone.utc) - cdate).days)
+                emails = getattr(w, "emails", None)
+                if isinstance(emails, str):
+                    emails = [emails]
+                if isinstance(emails, list):
+                    abuse_candidates = [e for e in emails if isinstance(e, str) and "abuse" in e.lower()]
+                    if abuse_candidates:
+                        abuse_email = abuse_candidates[0].strip()
+                    elif emails:
+                        abuse_email = str(emails[0]).strip()
+                if creation_date_str or registrar:
+                    lookup_source = "whois"
+        except Exception as exc:
+            logger.debug("WHOIS lookup fallback for %s: %s", root_domain, exc)
+
+    if not registrar:
+        registrar = "Unavailable (lookup failed/redacted)"
     if not abuse_email:
-        abuse_email = f"abuse@{domain}"
+        abuse_email = f"abuse@{root_domain}"
 
     intel = {
         "domain": domain,
-        "mx_records": mx_records,
+        "queried_domain": root_domain,
+        "lookup_source": lookup_source,
+        "mx_records": dns_info["mx_records"],
+        "a_records": dns_info["a_records"],
+        "ns_records": dns_info["ns_records"],
+        "spf_record": dns_info["spf_record"],
+        "dmarc_record": dns_info["dmarc_record"],
+        "ptr_hostname": dns_info["ptr_hostname"],
+        "hosting_clue": dns_info["hosting_clue"],
         "whois_registrar": registrar,
         "creation_date": creation_date_str,
         "domain_age_days": domain_age_days,
@@ -401,7 +714,7 @@ def _lookup_domain_intel(domain: str, is_demo_email: bool) -> dict[str, Any]:
         "lookalike_reason": lookalike_reason,
         "has_risky_tld": has_risky_tld,
     }
-    _DOMAIN_INTEL_CACHE[domain] = (now, intel)
+    _DOMAIN_INTEL_CACHE[cache_key] = (now, intel)
     return dict(intel)
 
 
@@ -658,7 +971,11 @@ def analyze_origin(parsed: dict[str, Any], headers_res: dict[str, Any]) -> dict[
         )
 
     sender_domain = parsed["metadata"].get("sender_domain", "")
-    domain_intel = _lookup_domain_intel(sender_domain, is_demo_email=is_demo_email)
+    domain_intel = _lookup_domain_intel(
+        sender_domain,
+        is_demo_email=is_demo_email,
+        origin_ip=origin_ip,
+    )
 
     return {
         "origin_ip": origin_ip,
